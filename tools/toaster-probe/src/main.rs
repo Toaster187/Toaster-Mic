@@ -4,6 +4,9 @@
 //!                         [--profile 0|1|2] [--secret HEX] [--standby]
 //!                         [--always-on] [--seconds N]
 //!   toaster-probe pc      --host IP [--port N] [--seconds N]  (receiver, no audio device)
+//!                         [--secret HEX --wake --counter N]
+//!   toaster-probe link    --host IP --secret HEX [--port N] [--paired] [--demand]
+//!                         [--seconds N]              (Always-On contact, no audio)
 //!   toaster-probe capture [--name "CABLE Output"] [--seconds N]   (Windows)
 //!   toaster-probe devices                                       (Windows)
 
@@ -28,6 +31,8 @@ fn main() {
         Some("phone") => phone(&args),
         #[cfg(windows)]
         Some("pc") => pc(&args),
+        #[cfg(windows)]
+        Some("link") => link(&args),
         #[cfg(windows)]
         Some("capture") => capture::run(&args),
         #[cfg(windows)]
@@ -222,20 +227,40 @@ fn pc(args: &[String]) {
     let secret = arg(args, "--secret").and_then(|s| unhex(&s));
     let counter: u64 = arg(args, "--counter").and_then(|s| s.parse().ok()).unwrap_or(1);
     let wake = secret.filter(|_| flag(args, "--wake")).map(|secret| toaster_windows::receiver::WakeConfig { secret, counter });
-    let pair = secret.filter(|_| flag(args, "--pair")).map(|s| (s, counter));
     let config = Config {
-        host, port, target_ms: 15, gain: 1.0, muted: false, wake, pair,
+        host, port, target_ms: 15, gain: 1.0, muted: false, wake,
         studio: Some(Box::new(toaster_dsp_stub())),
+        persistent: flag(args, "--always-on"),
     };
     let r = Receiver::start(config, output).expect("Empfänger");
     let end = Instant::now() + Duration::from_secs(seconds);
     while Instant::now() < end {
         std::thread::sleep(Duration::from_secs(1));
         let s = r.snapshot();
-        println!("{} | paired={} packets={} lost={} buffer={}ms target={}ms peak={} first_audio_ms={:?}",
-            r.status(), r.paired(), s.stats.received, s.stats.lost, s.stats.buffered_ms, s.target_ms, s.peak, r.first_audio_after_ms());
+        println!("{} | packets={} lost={} buffer={}ms target={}ms peak={} first_audio_ms={:?}",
+            r.status(), s.stats.received, s.stats.lost, s.stats.buffered_ms, s.target_ms, s.peak, r.first_audio_after_ms());
     }
     let _ = r.shutdown().join();
+}
+
+/// Pairs with the phone (if needed) and prints what it reports.
+#[cfg(windows)]
+fn link(args: &[String]) {
+    use toaster_windows::link::{Link, LinkConfig};
+    let host: Ipv4Addr = arg(args, "--host").and_then(|s| s.parse().ok()).expect("--host IP");
+    let port: u16 = arg(args, "--port").and_then(|s| s.parse().ok()).unwrap_or(toaster_core::wire::PHONE_PORT);
+    let seconds: u64 = arg(args, "--seconds").and_then(|s| s.parse().ok()).unwrap_or(10);
+    let config = LinkConfig {
+        phone: std::net::SocketAddrV4::new(host, port),
+        secret: arg(args, "--secret").and_then(|s| unhex(&s)).expect("--secret HEX"),
+        bind_port: toaster_core::wire::ANNOUNCE_PORT,
+        announce_counter: 0,
+        paired: flag(args, "--paired"),
+    };
+    let start = Instant::now();
+    let l = Link::start(config, move |e| println!("{:>6} ms {e:?}", start.elapsed().as_millis())).expect("UDP");
+    l.set_demand(flag(args, "--demand"));
+    std::thread::sleep(Duration::from_secs(seconds));
 }
 
 #[cfg(windows)]

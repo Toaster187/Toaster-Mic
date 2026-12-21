@@ -31,8 +31,10 @@ mod ui {
     use toaster_android_audio::device::{self, BuildInfo, InputDevice};
     use toaster_android_audio::settings::Calibration;
     use toaster_android_audio::status::{flag, EngineLock, Status, StatusCode};
-    use toaster_android_audio::{Mode, PhoneSettings};
+    use toaster_android_audio::{Mode, PairingFile, PhoneSettings};
     use toaster_core::calibration::{identify, LevelMeter};
+    use toaster_core::phone::LINK_VALID_MS;
+    use toaster_core::wire::link;
 
     use crate::java::{self, Java};
 
@@ -64,6 +66,10 @@ mod ui {
         /// button shows the requested state and further taps are ignored.
         transition_until: Option<std::time::Instant>,
         requested_running: bool,
+        /// Last time the UI restarted a failed Always-On engine.
+        last_heal: Option<std::time::Instant>,
+        /// Always-On was switched on before the microphone permission existed.
+        pending_standby: bool,
     }
 
     thread_local! {
@@ -114,6 +120,8 @@ mod ui {
             tick: 0,
             transition_until: None,
             requested_running: false,
+            last_heal: None,
+            pending_standby: false,
         }));
         STATE.with(|s| *s.borrow_mut() = Some(state));
         with(|s| s.init_ui());
@@ -135,6 +143,9 @@ mod ui {
         });
         ui.on_set_always_on(|v| {
             with(|s| s.set_always_on(v));
+        });
+        ui.on_unpair(|| {
+            with(|s| s.unpair());
         });
         ui.on_open_settings(|| {
             with(|s| s.ui.set_page(1));
@@ -205,10 +216,9 @@ mod ui {
             };
             self.ui.set_channel_names(ModelRc::new(VecModel::from(names)));
             self.refresh();
-            // After a phone restart Always-On needs one start from the foreground.
-            if self.settings.always_on && self.status.code == StatusCode::Stopped && self.java.can_record() {
-                self.java.send(java::STANDBY, "", 0);
-            }
+            // After a phone restart, an app update or "Beenden" Always-On needs
+            // one start from the foreground: opening the app is enough.
+            self.heal_always_on(true);
         }
 
         fn calibration_channels(&self) -> usize {
@@ -225,6 +235,22 @@ mod ui {
             if let Err(e) = self.settings.save(&self.files) {
                 self.ui.set_settings_error(format!("Speichern fehlgeschlagen: {e}").into());
             }
+        }
+
+        /// Always-On: (re)start the standby engine if it is not running.
+        /// `force` on app start; otherwise only after an engine error, at most
+        /// every 10 s (e.g. the UDP port was briefly taken).
+        fn heal_always_on(&mut self, force: bool) {
+            if !self.settings.always_on || self.engine_running() || !self.java.can_record() {
+                return;
+            }
+            let failed = self.status.code == StatusCode::Error && self.last_heal.is_none_or(|t| t.elapsed() >= Duration::from_secs(10));
+            if !force && !self.pending_standby && !failed {
+                return;
+            }
+            self.pending_standby = false;
+            self.last_heal = Some(std::time::Instant::now());
+            self.java.send(java::STANDBY, "", 0);
         }
 
         fn engine_running(&self) -> bool {
@@ -253,8 +279,12 @@ mod ui {
                 }
             }
             self.ui.set_running(running);
+            // Started with the button: the Always-On switch is not offered meanwhile.
+            let manual = running && (st.flags & flag::MANUAL != 0 || self.transition_until.is_some());
+            self.ui.set_manual(manual);
             let text = match st.code {
                 StatusCode::Stopped if st.message.is_empty() => "Bereit".to_string(),
+                StatusCode::Standby => format!("Always-On · {}", st.message),
                 _ if st.message.is_empty() => "…".to_string(),
                 _ => st.message.clone(),
             };
@@ -269,7 +299,6 @@ mod ui {
                 }
                 StatusCode::Streaming => format!("PC {peer} · Verbindung aktiv"),
                 StatusCode::Ready => "Noch kein PC verbunden. Am PC die Handy-IP eintragen und verbinden.".into(),
-                StatusCode::Standby => "Mikrofon aus · der gekoppelte PC weckt es bei Bedarf.".into(),
                 _ => String::new(),
             };
             self.ui.set_detail(detail.into());
@@ -293,12 +322,23 @@ mod ui {
             self.tick = self.tick.wrapping_add(1);
             let hint = if self.settings.live && !self.java.dnd_access() {
                 "Für Live in den Einstellungen den Zugriff auf „Nicht stören“ erlauben."
-            } else if self.settings.always_on && st.code == StatusCode::Standby && st.flags & flag::PAIRED == 0 {
-                "Always-On: einmal manuell starten und am PC verbinden – danach weckt der PC das Handy selbst."
             } else {
                 ""
             };
             self.ui.set_hint(hint.into());
+            self.ui.set_pair_request(if self.settings.always_on && st.flags & flag::PAIR_REQUEST != 0 && !running {
+                format!("Der PC {peer} möchte sich koppeln, das Handy ist aber noch mit einem anderen PC (oder einer älteren Installation) gekoppelt.").into()
+            } else {
+                SharedString::new()
+            });
+            let paired = if self.engine_running() {
+                st.flags & flag::PAIRED != 0
+            } else {
+                self.tick % 8 == 1 && PairingFile::load(&self.files).pairing().is_some() || self.tick % 8 != 1 && self.ui.get_paired()
+            };
+            self.ui.set_paired(paired);
+            self.ui.set_always_on_state(self.always_on_state().into());
+            self.heal_always_on(false);
             if self.pending_start && self.java.can_record() {
                 self.pending_start = false;
                 self.start();
@@ -312,8 +352,15 @@ mod ui {
             }
             if self.capturing() {
                 self.transition(false);
-                // Manual stop. With Always-On the phone returns to standby.
-                self.java.send(if self.settings.always_on { java::STANDBY } else { java::STOP }, "", 0);
+                if !self.settings.always_on {
+                    self.java.send(java::STOP, "", 0);
+                } else if self.status.flags & flag::MANUAL != 0 {
+                    // Back to standby. "paused": a program that uses the
+                    // microphone right now does not restart it.
+                    self.java.send(java::STANDBY, "paused", 1);
+                } else {
+                    self.java.send(java::SET, "pause", 1);
+                }
                 return;
             }
             if !self.java.can_record() {
@@ -423,19 +470,66 @@ mod ui {
             }
         }
 
+        fn always_on_state(&self) -> &'static str {
+            if !self.settings.always_on {
+                return "Aus · auf Handy und PC einschalten, dann startet das Mikrofon bei Bedarf von selbst.";
+            }
+            let st = &self.status;
+            match st.code {
+                StatusCode::Standby if st.flags & flag::PAIRED == 0 => {
+                    "An · wartet auf den PC. Dort Always-On einschalten und diese Handy-IP eintragen."
+                }
+                StatusCode::Standby => {
+                    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+                    let present = now.saturating_sub(st.pc_seen as u64) * 1000 < LINK_VALID_MS;
+                    if !present {
+                        "An · der PC ist nicht erreichbar oder Always-On ist dort aus."
+                    } else if st.pc_flags & link::ALWAYS_ON == 0 {
+                        "An · am PC ist Always-On aus."
+                    } else if st.flags & flag::PAUSED != 0 {
+                        "An · gestoppt, bis ein Programm am PC das Mikrofon neu öffnet."
+                    } else {
+                        "An · mit dem PC verbunden. Das Mikrofon startet, sobald dort ein Programm es nutzt."
+                    }
+                }
+                StatusCode::Streaming => "An · der PC nutzt das Mikrofon.",
+                StatusCode::Starting | StatusCode::Ready => "An · Mikrofon läuft.",
+                StatusCode::Error => "An · Fehler, wird neu gestartet …",
+                StatusCode::Stopped if self.last_heal.is_some_and(|t| t.elapsed() < Duration::from_secs(5)) => "An · wird bereitgestellt …",
+                StatusCode::Stopped => "An, aber beendet · App neu öffnen oder aus- und einschalten.",
+            }
+        }
+
+        /// Removes the pairing here and on the PC.
+        fn unpair(&mut self) {
+            if self.engine_running() {
+                self.java.send(java::SET, "unpair", 1);
+            } else {
+                let mut p = PairingFile::load(&self.files);
+                p.set(None);
+                let _ = p.save(&self.files);
+                self.ui.set_paired(false);
+            }
+        }
+
         fn set_always_on(&mut self, v: bool) {
             self.settings.always_on = v;
             self.ui.set_always_on(v);
             self.save();
             if v && !self.engine_running() {
                 if self.java.can_record() {
+                    self.last_heal = Some(std::time::Instant::now());
                     self.java.send(java::STANDBY, "", 0);
                 } else {
+                    // Standby starts once the permission is granted (refresh).
+                    self.pending_standby = true;
                     self.java.request_permissions();
                 }
-            } else if !v && self.status.code == StatusCode::Standby {
+            } else if !v && self.engine_running() && self.status.flags & flag::MANUAL == 0 {
+                // Also ends a capture that Always-On started.
                 self.java.send(java::STOP, "", 0);
             }
+            self.ui.set_always_on_state(self.always_on_state().into());
         }
 
         fn set_gain(&mut self, v: f32) {

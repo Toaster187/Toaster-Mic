@@ -35,7 +35,7 @@ mod jni_api {
 
     /// Returns 0 on success; otherwise the reason is in the status file.
     #[no_mangle]
-    pub extern "system" fn Java_de_toaster_mic_Native_start(mut env: JNIEnv, class: JClass, context: JObject, standby: jboolean) -> jint {
+    pub extern "system" fn Java_de_toaster_mic_Native_start(mut env: JNIEnv, class: JClass, context: JObject, standby: jboolean, paused: jboolean) -> jint {
         if let Ok(vm) = env.get_java_vm() {
             let _ = VM.set(vm);
         }
@@ -57,7 +57,7 @@ mod jni_api {
         let unprocessed = device::unprocessed_supported(&mut env, &context);
         let (plan, fallback) = engine::plan(&settings, &build, &devices, mics, unprocessed);
         let setup = Setup { files: files.clone(), settings, plan, fallback };
-        match Engine::start(setup, standby == JNI_TRUE, Arc::new(notify)) {
+        match Engine::start(setup, standby == JNI_TRUE, paused == JNI_TRUE, Arc::new(notify)) {
             Ok(e) => {
                 *slot = Some(e);
                 0
@@ -101,6 +101,22 @@ mod jni_api {
     #[no_mangle]
     pub extern "system" fn Java_de_toaster_mic_Native_setLive(_env: JNIEnv, _class: JClass, live: jboolean) {
         with_shared(|s| s.live.store(live == JNI_TRUE, Ordering::Relaxed));
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_de_toaster_mic_Native_pause(_env: JNIEnv, _class: JClass) {
+        with_shared(|s| {
+            s.pause.store(true, Ordering::Release);
+            s.wake();
+        });
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_de_toaster_mic_Native_unpair(_env: JNIEnv, _class: JClass) {
+        with_shared(|s| {
+            s.unpair.store(true, Ordering::Release);
+            s.wake();
+        });
     }
 
     #[no_mangle]

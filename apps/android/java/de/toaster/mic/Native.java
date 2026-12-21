@@ -6,12 +6,16 @@ import android.content.Context;
 final class Native {
     static { System.loadLibrary("toaster_engine"); }
     private Native() { }
-    static native int start(Context context, boolean standby);
+    /** paused: the user just stopped the microphone, the PC must not restart it for the current use. */
+    static native int start(Context context, boolean standby, boolean paused);
     static native void stop();
     static native void setMuted(boolean muted);
     static native void setGain(int percent);
     static native void setLeft(int left);
     static native void setLive(boolean live);
+    /** Always-On: stop the running capture until the PC no longer needs it. */
+    static native void pause();
+    static native void unpair();
     static native void networkChanged();
     static native boolean isRunning();
     /** Called by the engine from its control thread. */

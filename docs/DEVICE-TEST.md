@@ -32,6 +32,8 @@
 | Wecken | `toaster-probe capture --seconds 20` am PC (öffnet CABLE Output) | `first_audio_ms` notieren (WLAN-Stromsparen, erwartet 0,3–1 s) |
 | Übergang | wie oben, Studio-Modus, über 10 s hinaus aufnehmen | `max_gap_ms` ≤ 500, erwartet < 50 |
 | Doze | `adb shell dumpsys deviceidle force-idle`, dann Programm öffnet Mikrofon | Handy wacht auf |
+| Kopplung | Always-On auf beiden Geräten einschalten, kein Programm nimmt auf | Beide Apps melden „bereit“ bzw. „mit dem PC verbunden“, Mikrofonanzeige bleibt aus |
+| Stoppen | Discord nimmt auf, am Handy „Stoppen“ | Bleibt aus, bis Discord das Mikrofon neu öffnet |
 | Neustart Handy | Always-On an, Handy neu starten | Benachrichtigung „Toaster Mic bereitstellen“, ein Tipp genügt |
 | Live | Testbenachrichtigung `adb shell cmd notification post -S bigtext test "Test"` während Übertragung | kein Ton, keine Vibration; Anruf/Wecker hörbar |
 | IP-Wechsel | Handy-WLAN neu verbinden (neue IP), danach Programm öffnet Mikrofon | PC übernimmt die neue IP (ANNOUNCE) |

@@ -1,6 +1,6 @@
 # Toaster Mic UDP v3
 
-Alle Mehrbyte-Zahlen sind little-endian. Das Handy lauscht standardmäßig auf UDP 8125, ein gekoppelter PC im Always-On-Modus auf UDP 8126. Implementierung: `crates/toaster-core` (`wire.rs`, `keyx.rs`, `phone.rs`); Android und Windows verwenden denselben Code.
+Alle Mehrbyte-Zahlen sind little-endian. Das Handy lauscht standardmäßig auf UDP 8125, ein PC mit Always-On auf UDP 8126. Implementierung: `crates/toaster-core` (`wire.rs`, `keyx.rs`, `phone.rs`); Android und Windows verwenden denselben Code.
 
 ## Schlüsselaustausch (`TMK2`, unverändert seit v2)
 
@@ -14,7 +14,7 @@ Alle Mehrbyte-Zahlen sind little-endian. Das Handy lauscht standardmäßig auf U
 | --- | --- | --- |
 | 0 | 4 | `TMIC` |
 | 4 | 1 | Version `3` |
-| 5 | 1 | Typ: HELLO 1, AUDIO 2, STOP 3, PAIR 4, WAKE 5, ANNOUNCE 6 |
+| 5 | 1 | Typ: HELLO 1, AUDIO 2, STOP 3, PAIR 4, WAKE 5, ANNOUNCE 6, LINK 7 |
 | 6 | 1 | Kanäle: Audio 1–4, sonst 0 |
 | 7 | 1 | Flags (Audio): Bit 0 stumm, Bit 1 Studio, Bits 2–3 Latenzprofil (0 niedrig, 1 ausgewogen, 2 Akku), Bit 4 reserviert (Wiedergabe-Referenz), Bit 5 Schnellstart |
 | 8 | 8 | Sitzungs-ID |
@@ -22,17 +22,22 @@ Alle Mehrbyte-Zahlen sind little-endian. Das Handy lauscht standardmäßig auf U
 | 20 | 4 | `48000` |
 | 24 | 2 | Frames: 240 bei 1–2 Kanälen (5 ms), 160 bei 3–4 Kanälen (3,33 ms); Steuerung 0 |
 | 26 | 2 | Länge der Steuer-Nutzdaten (≤ 128), Audio 0 |
-| 28 | 8 | Zähler (PAIR, WAKE, ANNOUNCE), sonst 0 |
+| 28 | 8 | Zähler (PAIR, WAKE, ANNOUNCE, LINK), sonst 0 |
 
 **Audio:** PCM16 verschachtelt, AES-256-GCM, Nonce = Header-Bytes 8–19, der gesamte Header ist AAD. Die Sequenz wird pro Schlüssel nie wiederverwendet; vor einem Überlauf beendet das Handy die Aufnahme.
 
 **Steuerung:** Tag = erste 16 Byte HMAC-SHA256 über Header und Nutzdaten.
 
-- **HELLO** (PC → Handy, jede Sekunde): bestätigt den Schlüsselbesitz und hält die Verbindung 3,5 s. Eine aktive Verbindung wird nicht von einem anderen Endpunkt übernommen.
+- **HELLO** (PC → Handy, jede Sekunde): bestätigt den Schlüsselbesitz und hält die Verbindung 3,5 s. Eine aktive Verbindung wird nicht von einem anderen Endpunkt übernommen. Im Ruhezustand wird HELLO ignoriert.
 - **STOP** (PC → Handy): beendet die Übertragung.
-- **PAIR** (PC → Handy, Sitzungsschlüssel): Nutzdaten = 32-Byte-Kopplungsgeheimnis XOR HMAC(Sitzungsschlüssel, `TMIC-PAIR` ‖ Sitzung ‖ Zähler). Das Handy speichert Geheimnis, PC-Adresse und Mindestzähler und antwortet mit einem leeren PAIR als Bestätigung.
-- **WAKE** (PC → Handy, Kopplungsgeheimnis): Nutzdaten = TMK2-Angebot des PCs mit derselben Sitzungs-ID. Der Zähler muss größer sein als jeder zuvor angenommene. Das Handy antwortet mit TMK2 und sendet sofort Audio. Wiederholungen desselben WAKE (alle 150 ms) erhalten dieselbe Antwort. Im Ruhezustand ignoriert das Handy alles außer gültigem WAKE.
-- **ANNOUNCE** (Handy → PC:8126, Kopplungsgeheimnis): Nutzdaten = UDP-Port des Handys; die Absenderadresse ist die neue Handy-IP. Der Zähler muss steigen.
+- **PAIR** (PC → Handy, Sitzungsschlüssel): Nutzdaten = 32-Byte-Kopplungsgeheimnis XOR HMAC(Sitzungsschlüssel, `TMIC-PAIR` ‖ Sitzung ‖ Zähler). Direkt nach TMK2 erlaubt, auch im Ruhezustand; startet nie das Mikrofon. Das Handy antwortet mit PAIR und einem Ergebnisbyte: 0 = gespeichert, 1 = bereits mit einem anderen Geheimnis gekoppelt, 2 = Always-On ist am Handy aus. Eine vorhandene Kopplung wird nie überschrieben.
+- **WAKE** (PC → Handy, Kopplungsgeheimnis): Nutzdaten = TMK2-Angebot des PCs mit derselben Sitzungs-ID. Nur angenommen, wenn am Handy Always-On an und nicht „gestoppt“ ist. Der Zähler muss größer sein als jeder zuvor angenommene. Das Handy antwortet mit TMK2 und sendet sofort Audio. Wiederholungen desselben WAKE (alle 150 ms in den ersten 10 s eines Verbindungsverlusts, danach jede Sekunde) erhalten dieselbe Antwort. Nach 3 s ohne Audio sendet der PC WAKE zusätzlich alle 5 s an 255.255.255.255 und an die /24-Broadcastadresse der letzten Handy-IP; antwortet das Handy mit TMK2 und passender Sitzungs-ID von einer neuen Adresse, übernimmt der PC diese Adresse.
+- **LINK** (PC → Handy, Kopplungsgeheimnis): Zustand des PCs. Alle 30 s, sofort bei jeder Änderung, jede Sekunde bis zur Antwort und alle 5 s, wenn Always-On am Handy aus ist oder das Handy länger als eine Minute fehlt (dann auch per Broadcast).
+- **ANNOUNCE** (Handy → PC, Kopplungsgeheimnis): Zustand und UDP-Port des Handys. Als Antwort auf LINK mit dessen Sitzungs-ID und Zähler; unaufgefordert mit eigener Sitzungs-ID und steigendem Zähler an die gespeicherte PC-Adresse und 255.255.255.255, jeweils Port 8126, sowie an den Absender des letzten LINK (Start, Ende, Netzwechsel, Stoppen).
+
+LINK und ANNOUNCE tragen 4 Byte Nutzdaten: Bits, 0, UDP-Port. Sie sind mit HMAC(Kopplungsgeheimnis, `TMIC-LINK` bzw. `TMIC-ANNC` ‖ Sitzung ‖ Zähler) per XOR verschlüsselt. Bits: 1 = Always-On an, 2 = ein Programm nimmt auf (PC), 4 = vom Benutzer gestoppt (Handy), 8 = Mikrofon läuft (Handy), 16 = Kopplung aufgehoben. Das Handy hebt „gestoppt“ auf, sobald ein LINK ohne Bit 2 eintrifft.
+
+Zähler für WAKE, LINK und ANNOUNCE liegen nie unter der aktuellen Unix-Zeit in Millisekunden.
 
 ## Grenzen
 

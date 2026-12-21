@@ -27,8 +27,34 @@ pub const STOP: u8 = 3;
 pub const PAIR: u8 = 4;
 /// PC -> idle phone: embedded key-exchange offer, authenticated with the pairing secret.
 pub const WAKE: u8 = 5;
-/// Phone -> paired PC: "I am reachable at this address", authenticated with the pairing secret.
+/// Phone -> paired PC: address and Always-On state. Sent as the answer to LINK
+/// (same session and counter) and on its own when something changed.
 pub const ANNOUNCE: u8 = 6;
+/// PC -> paired phone: presence and Always-On state ("a program records").
+pub const LINK: u8 = 7;
+
+/// State bits exchanged by LINK and ANNOUNCE.
+pub mod link {
+    /// The sender has Always-On switched on.
+    pub const ALWAYS_ON: u8 = 1;
+    /// PC: a program currently records from the virtual microphone.
+    pub const DEMAND: u8 = 2;
+    /// Phone: stopped by the user until the current demand ends.
+    pub const PAUSED: u8 = 4;
+    /// Phone: the microphone is running.
+    pub const CAPTURING: u8 = 8;
+    /// The sender removed the pairing.
+    pub const UNPAIR: u8 = 16;
+}
+
+/// Payload byte of the phone's PAIR answer.
+pub mod pair_result {
+    pub const OK: u8 = 0;
+    /// The phone is already paired with another PC (or an older pairing).
+    pub const OTHER_PC: u8 = 1;
+    /// Always-On is switched off on the phone.
+    pub const ALWAYS_ON_OFF: u8 = 2;
+}
 
 /// Default UDP port of the phone.
 pub const PHONE_PORT: u16 = 8125;
@@ -184,7 +210,7 @@ pub fn parse_header(data: &[u8]) -> Option<Header> {
                 return None;
             }
         }
-        HELLO | STOP | PAIR | WAKE | ANNOUNCE => {
+        HELLO | STOP | PAIR | WAKE | ANNOUNCE | LINK => {
             if h.channels != 0 || h.frames != 0 || h.payload as usize > MAX_CONTROL_PAYLOAD {
                 return None;
             }
@@ -307,6 +333,55 @@ pub fn pair_payload(session_key: &SessionKey, session: u64, counter: u64, secret
         out[i] = secret[i] ^ mask[i];
     }
     out
+}
+
+/// Decrypted content of LINK and ANNOUNCE.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct LinkState {
+    /// Bits of [`link`].
+    pub flags: u8,
+    /// Phone: its UDP port. PC: 0.
+    pub port: u16,
+}
+
+const LINK_PAYLOAD: usize = 4;
+
+/// Light encryption of the state messages: XOR with an HMAC-SHA256 mask that
+/// is unique per kind (= direction), session and counter; the datagram as a
+/// whole is authenticated like every control datagram.
+fn link_mask(key: &ControlKey, kind: u8, session: u64, counter: u64) -> [u8; 32] {
+    key.mask(if kind == LINK { b"TMIC-LINK" } else { b"TMIC-ANNC" }, session, counter)
+}
+
+/// `kind` is LINK (from the PC) or ANNOUNCE (from the phone).
+pub fn seal_link(key: &ControlKey, kind: u8, session: u64, counter: u64, state: LinkState) -> Vec<u8> {
+    let port = state.port.to_le_bytes();
+    let mut payload = [state.flags, 0, port[0], port[1]];
+    for (b, m) in payload.iter_mut().zip(link_mask(key, kind, session, counter)) {
+        *b ^= m;
+    }
+    key.seal(kind, session, counter, &payload)
+}
+
+pub fn open_link(key: &ControlKey, kind: u8, data: &[u8]) -> Option<(Header, LinkState)> {
+    let (h, payload) = key.open(data)?;
+    if h.kind != kind || payload.len() != LINK_PAYLOAD {
+        return None;
+    }
+    let mut p = [0u8; LINK_PAYLOAD];
+    for ((b, c), m) in p.iter_mut().zip(payload).zip(link_mask(key, kind, h.session, h.counter)) {
+        *b = c ^ m;
+    }
+    Some((h, LinkState { flags: p[0], port: u16::from_le_bytes([p[2], p[3]]) }))
+}
+
+/// Next value of a counter that must also grow across restarts: never below
+/// the wall clock in milliseconds.
+pub fn next_counter(last: u64) -> u64 {
+    let unix_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64);
+    unix_ms.max(last.saturating_add(1))
 }
 
 /// Write interleaved samples as little-endian PCM16.

@@ -11,8 +11,8 @@ use toaster_android_audio::capture::{self, Capture, CaptureConfig};
 use toaster_android_audio::device::{self, BuildInfo, InputDevice};
 use toaster_android_audio::status::{flag, EngineLock, Status, StatusCode, StatusWriter};
 use toaster_android_audio::{Mode, PairingFile, PhoneSettings};
-use toaster_core::phone::{self, Event, Peer, PhoneControl, LEASE_MS};
-use toaster_core::wire::{self, flags};
+use toaster_core::phone::{Event, Peer, PhoneControl, LEASE_MS};
+use toaster_core::wire::{self, flags, link, LinkState};
 use toaster_core::now_ms;
 
 use crate::sender::Sender;
@@ -27,6 +27,10 @@ const FAST_START_MS: u64 = 10_000;
 pub struct Shared {
     pub stop: AtomicBool,
     pub announce: AtomicBool,
+    /// Button "Stoppen" while Always-On started the microphone.
+    pub pause: AtomicBool,
+    /// Button "Kopplung aufheben".
+    pub unpair: AtomicBool,
     pub muted: AtomicBool,
     pub live: AtomicBool,
     pub gain_pct: AtomicU32,
@@ -205,7 +209,8 @@ pub struct Engine {
 }
 
 impl Engine {
-    pub fn start(setup: Setup, standby: bool, notify: Arc<dyn Fn(i32, i32) + Send + Sync>) -> Result<Engine, String> {
+    /// `paused`: the user just stopped the microphone (standby only).
+    pub fn start(setup: Setup, standby: bool, paused: bool, notify: Arc<dyn Fn(i32, i32) + Send + Sync>) -> Result<Engine, String> {
         let wake_fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
         if wake_fd < 0 {
             return Err("eventfd nicht verfügbar".into());
@@ -213,7 +218,10 @@ impl Engine {
         let s = &setup.settings;
         let shared = Arc::new(Shared {
             stop: AtomicBool::new(false),
-            announce: AtomicBool::new(standby),
+            // Tell a paired PC where the phone is at every start (no-op unpaired).
+            announce: AtomicBool::new(true),
+            pause: AtomicBool::new(false),
+            unpair: AtomicBool::new(false),
             muted: AtomicBool::new(s.muted),
             live: AtomicBool::new(s.live),
             gain_pct: AtomicU32::new(s.gain),
@@ -233,8 +241,10 @@ impl Engine {
         let socket = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), s.port))
             .map_err(|e| format!("UDP-Port {} belegt: {e}", s.port))?;
         socket.set_nonblocking(true).map_err(|e| e.to_string())?;
+        // ANNOUNCE also goes to the broadcast address: the PC may have a new IP too.
+        let _ = socket.set_broadcast(true);
         let socket = Arc::new(socket);
-        let mut control = Control::new(setup, shared.clone(), socket, notify, standby)?;
+        let mut control = Control::new(setup, shared.clone(), socket, notify, standby, paused)?;
         let thread = std::thread::Builder::new()
             .name("toaster-control".into())
             .spawn(move || control.run())
@@ -267,7 +277,10 @@ struct Control {
     notify: Arc<dyn Fn(i32, i32) + Send + Sync>,
     phone: PhoneControl,
     pairing_file: PairingFile,
-    always_on: bool,
+    /// Started in standby by Always-On, not by hand.
+    auto: bool,
+    announce_session: u64,
+    pc_seen: u32,
     capture: Option<Capture>,
     plan_label: String,
     capture_channels: u8,
@@ -285,14 +298,22 @@ impl Control {
         socket: Arc<UdpSocket>,
         notify: Arc<dyn Fn(i32, i32) + Send + Sync>,
         standby: bool,
+        paused: bool,
     ) -> Result<Control, String> {
         let lock = EngineLock::acquire(&setup.files);
         let pairing_file = PairingFile::load(&setup.files);
         let mut phone = PhoneControl::new(pairing_file.pairing());
         phone.standby = standby;
+        phone.always_on = standby || setup.settings.always_on;
+        if standby && paused {
+            phone.pause(now_ms());
+        }
+        phone.port = setup.settings.port;
         let status = StatusWriter::open(&setup.files);
         let mut c = Control {
-            always_on: standby,
+            auto: standby,
+            announce_session: toaster_core::random_u64(),
+            pc_seen: 0,
             setup,
             shared,
             socket,
@@ -353,11 +374,7 @@ impl Control {
         self.phone.drop_peer();
         self.phone.standby = true;
         self.code = StatusCode::Standby;
-        self.message = if self.phone.pairing.is_some() {
-            "Always-On bereit · wartet auf den PC".into()
-        } else {
-            "Always-On: einmal am PC manuell verbinden, um zu koppeln".into()
-        };
+        self.message = "Mikrofon aus".into();
         self.shared.announce.store(true, Ordering::Release);
         self.write_status();
         (self.notify)(EVENT_IDLE, self.profile());
@@ -388,6 +405,15 @@ impl Control {
             }
             let failure = self.shared.error.lock().unwrap().take();
             if let Some(e) = failure {
+                if self.auto {
+                    // Always-On survives a broken capture (call, other app took
+                    // the microphone): back to standby, the PC wakes it again.
+                    self.phone.block_wake(now_ms());
+                    self.enter_standby();
+                    self.message = format!("Mikrofon aus · letzte Aufnahme unterbrochen ({e})");
+                    self.write_status();
+                    continue;
+                }
                 self.code = StatusCode::Error;
                 self.message = format!("Fehler: {e}");
                 self.capture = None;
@@ -395,8 +421,17 @@ impl Control {
                 (self.notify)(EVENT_STOPPED, 0);
                 break;
             }
+            if self.shared.unpair.swap(false, Ordering::AcqRel) {
+                self.announce(LinkState { flags: link::UNPAIR, port: self.phone.port });
+                self.phone.set_pairing(None);
+                self.unpaired();
+            }
+            if self.shared.pause.swap(false, Ordering::AcqRel) && self.auto {
+                self.phone.pause(now_ms());
+                self.enter_standby();
+            }
             if self.shared.announce.swap(false, Ordering::AcqRel) {
-                self.announce();
+                self.announce(self.phone.link_state());
             }
             while let Ok((n, from)) = self.socket.recv_from(&mut rx) {
                 events.clear();
@@ -409,7 +444,7 @@ impl Control {
             }
             let now = now_ms();
             let active = self.phone.active(now).is_some();
-            if self.always_on && self.capture.is_some() && !active && self.phone.standby_allowed(now) {
+            if self.auto && self.capture.is_some() && !active && self.phone.standby_allowed(now) {
                 // The PC stopped or vanished: back to the sparse standby.
                 self.enter_standby();
             }
@@ -420,6 +455,10 @@ impl Control {
         }
         self.capture = None;
         self.shared.set_peer(None);
+        if self.phone.always_on {
+            // Tell the PC at once; a following start reports itself again.
+            self.announce(LinkState { flags: 0, port: self.phone.port });
+        }
         if self.code != StatusCode::Error {
             self.code = StatusCode::Stopped;
             self.message = "Gestoppt".into();
@@ -443,10 +482,10 @@ impl Control {
             Event::Woken(_) => {
                 if self.capture.is_none() {
                     if let Err(m) = self.start_capture(true) {
-                        self.code = StatusCode::Error;
-                        self.message = format!("Fehler: {m}");
-                        self.phone.drop_peer();
-                        self.phone.standby = true;
+                        self.phone.block_wake(now_ms());
+                        self.enter_standby();
+                        self.message = format!("Mikrofon aus · konnte nicht starten ({m})");
+                        self.write_status();
                     }
                 }
             }
@@ -454,16 +493,35 @@ impl Control {
                 self.pairing_file.set(Some(&p));
                 let _ = self.pairing_file.save(&self.setup.files);
             }
+            Event::Unpaired => self.unpaired(),
+            Event::Link => {
+                self.pc_seen = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs() as u32);
+            }
+            // Shown by the status (flag PAIR_REQUEST).
+            Event::PairRequest => {}
         }
     }
 
-    fn announce(&mut self) {
-        let Some(p) = self.phone.pairing.clone() else { return };
-        let Some(IpAddr::V4(pc)) = p.pc else { return };
-        self.pairing_file.announce_counter += 1;
+    fn unpaired(&mut self) {
+        self.pc_seen = 0;
+        self.pairing_file.set(None);
         let _ = self.pairing_file.save(&self.setup.files);
-        let d = phone::announce(&p, self.pairing_file.announce_counter, self.setup.settings.port);
+    }
+
+    /// Reports address and Always-On state to the paired PC without being asked.
+    fn announce(&mut self, state: LinkState) {
+        let Some(IpAddr::V4(pc)) = self.phone.pairing.as_ref().and_then(|p| p.pc) else { return };
+        self.pairing_file.announce_counter = wire::next_counter(self.pairing_file.announce_counter);
+        let _ = self.pairing_file.save(&self.setup.files);
+        let Some(d) = self.phone.announce(self.announce_session, self.pairing_file.announce_counter, state) else { return };
         let _ = self.socket.send_to(&d, SocketAddr::new(IpAddr::V4(pc), wire::ANNOUNCE_PORT));
+        if let Some(l) = self.phone.link {
+            let _ = self.socket.send_to(&d, l.from);
+        }
+        // The PC may have moved as well; the datagram is authenticated.
+        let _ = self.socket.send_to(&d, SocketAddr::new(IpAddr::V4(Ipv4Addr::BROADCAST), wire::ANNOUNCE_PORT));
     }
 
     fn refresh_status(&mut self, now: u64) {
@@ -502,6 +560,16 @@ impl Control {
         if now_ms() < s.fast_until.load(Ordering::Relaxed) {
             f |= flag::FAST_START;
         }
+        if !self.auto {
+            f |= flag::MANUAL;
+        }
+        if self.phone.paused {
+            f |= flag::PAUSED;
+        }
+        let request = self.phone.pair_request.filter(|_| peer.is_none());
+        if request.is_some() {
+            f |= flag::PAIR_REQUEST;
+        }
         let capturing = self.capture.is_some();
         let status = Status {
             code: self.code,
@@ -510,13 +578,16 @@ impl Control {
             peak: if capturing { s.peak.load(Ordering::Relaxed) as u16 } else { 0 },
             left_peak: if capturing { s.left_peak.load(Ordering::Relaxed) as u16 } else { 0 },
             right_peak: if capturing { s.right_peak.load(Ordering::Relaxed) as u16 } else { 0 },
-            peer: match peer {
-                Some(SocketAddr::V4(a)) => a.ip().octets(),
+            peer: match (peer, request) {
+                (Some(SocketAddr::V4(a)), _) => a.ip().octets(),
+                (None, Some(IpAddr::V4(ip))) => ip.octets(),
                 _ => [0; 4],
             },
             packets: s.packets.load(Ordering::Relaxed),
             pid: std::process::id(),
             link_age_ms: if peer.is_some() { now_ms().saturating_sub(self.phone.last_hello()).min(u16::MAX as u64) as u16 } else { 0 },
+            pc_seen: self.pc_seen,
+            pc_flags: self.phone.link.map_or(0, |l| l.flags),
             message: self.message.clone(),
         };
         self.status.write(&status);

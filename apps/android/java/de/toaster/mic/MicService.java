@@ -58,9 +58,13 @@ public class MicService extends Service {
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent == null) {
-            // Restarted by the system after the process was killed: Android does
-            // not grant microphone access without a user interaction then.
-            if (Prefs.bool(this, "always_on")) BootReceiver.notifyReady(this);
+            // Restarted by the system after the process was killed (Always-On is
+            // sticky). Android 11+ grants no microphone access without a user
+            // interaction then: ask for one tap. Android 9/10 resume directly.
+            if (Prefs.bool(this, "always_on")) {
+                if (BootReceiver.canResumeInBackground() && startEngine(true, false)) return START_STICKY;
+                BootReceiver.notifyReady(this);
+            }
             shutdown();
             return START_NOT_STICKY;
         }
@@ -72,18 +76,11 @@ public class MicService extends Service {
                 boolean wantStandby = STANDBY.equals(action);
                 // A repeated request must not restart a running engine (that
                 // briefly showed "Gestoppt"); only a mode change re-plans it.
-                boolean replan = "replan".equals(intent.getStringExtra("key"));
-                if (running && standby == wantStandby && !replan) return START_NOT_STICKY;
-                foreground(wantStandby);
-                if (running) Native.stop();
-                muted = Prefs.bool(this, "muted");
-                live = Prefs.bool(this, "live");
-                standby = wantStandby;
-                running = Native.start(this, wantStandby) == 0;
-                if (!running) { shutdown(); return START_NOT_STICKY; }
-                watchNetwork();
-                getSystemService(NotificationManager.class).cancel(8126);
-                return START_NOT_STICKY;
+                String key = intent.getStringExtra("key");
+                boolean replan = "replan".equals(key);
+                if (running && standby == wantStandby && !replan) return sticky();
+                if (!startEngine(wantStandby, "paused".equals(key))) { shutdown(); return START_NOT_STICKY; }
+                return sticky();
             }
             case MUTE:
                 if (!running) { stopIfIdle(); return START_NOT_STICKY; }
@@ -98,6 +95,8 @@ public class MicService extends Service {
                 if ("muted".equals(key)) { muted = value != 0; Native.setMuted(muted); refreshNotification(); }
                 else if ("gain".equals(key)) Native.setGain(value);
                 else if ("left".equals(key)) Native.setLeft(value);
+                else if ("pause".equals(key)) Native.pause();
+                else if ("unpair".equals(key)) Native.unpair();
                 else if ("live".equals(key)) { live = value != 0; Native.setLive(live); if (capturing) LiveMode.set(this, live); }
                 return START_NOT_STICKY;
             }
@@ -108,6 +107,28 @@ public class MicService extends Service {
     }
 
     private void stopIfIdle() { if (!running) stopSelf(); }
+
+    /** Always-On: the system restarts the service if it kills the process. */
+    private int sticky() { return Prefs.bool(this, "always_on") ? START_STICKY : START_NOT_STICKY; }
+
+    private boolean startEngine(boolean wantStandby, boolean paused) {
+        try {
+            foreground(wantStandby);
+        } catch (RuntimeException e) {
+            // Background start not allowed (Android 12+): needs one tap.
+            if (Prefs.bool(this, "always_on")) BootReceiver.notifyReady(this);
+            return false;
+        }
+        if (running) Native.stop();
+        muted = Prefs.bool(this, "muted");
+        live = Prefs.bool(this, "live");
+        standby = wantStandby;
+        running = Native.start(this, wantStandby, paused) == 0;
+        if (!running) return false;
+        watchNetwork();
+        getSystemService(NotificationManager.class).cancel(8126);
+        return true;
+    }
 
     private void onEngineEvent(int event, int profile) {
         switch (event) {
@@ -184,7 +205,7 @@ public class MicService extends Service {
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setContentIntent(open).setOngoing(true).setOnlyAlertOnce(true);
         if (idle) {
-            b.setContentTitle("Toaster Mic · bereit").setContentText("Always-On: der PC weckt das Mikrofon bei Bedarf.");
+            b.setContentTitle("Toaster Mic · Always-On").setContentText("Mikrofon aus · startet, sobald der PC es braucht.");
         } else {
             b.setContentTitle("Toaster Mic · " + (muted ? "stumm" : "Mikrofon aktiv")).setContentText("WLAN-Übertragung. Tippen zum Öffnen.")
                 .addAction(new Notification.Action.Builder(null, muted ? "Ton an" : "Stumm", mute).build());

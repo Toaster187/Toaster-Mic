@@ -1,4 +1,4 @@
-# Toaster Mic 0.5 (Android + Windows, Rust)
+# Toaster Mic 0.5.2 (Android + Windows, Rust)
 
 WLAN-Mikrofon: das Handy nimmt auf, der PC spielt das Signal in VB-CABLE ab, und jedes Programm nutzt **CABLE Output** als Mikrofon. Beide Apps sind ab 0.5 in Rust geschrieben und auf geringen Akku-, CPU- und Speicherbedarf im Hintergrund ausgelegt. Android 9+, Windows 10/11 x64.
 
@@ -32,14 +32,21 @@ Während der Übertragung aktiviert Android die eigene Regel **„Toaster Mic Li
 
 ## Always-On
 
-Optional auf beiden Seiten einschaltbar: Handy-Schalter **Always-On** und PC-Einstellung **Always-On** plus **Mit Windows starten**.
+Auf Handy **und** PC gibt es einen Schalter ganz oben auf der Hauptseite (am PC zusätzlich im Menü des Infobereich-Symbols). **Nur wenn beide an sind**, startet das Handy-Mikrofon von selbst:
 
-- **Kopplung:** einmal manuell verbinden, während Always-On eingeschaltet ist. Der PC übergibt dann ein Kopplungsgeheimnis. Danach reagiert das Handy im Ruhezustand nur noch auf authentifizierte Weckpakete dieses PCs; Wiederholungen alter Pakete werden abgewiesen.
-- **Ruhezustand am Handy:** Der kleine Hintergrundprozess `:audio` (ohne Oberfläche) wartet auf dem UDP-Port. Es gibt keine Aufnahme, keinen Wake-Lock, keinen WLAN-Lock und keine Timer; die CPU darf schlafen. Im Emulator wurden in 20 Sekunden 0 CPU-Ticks gemessen.
-- **Ruhezustand am PC:** Symbol im Infobereich, kein Audiostream. Windows meldet ereignisgesteuert, wann ein Programm **CABLE Output** öffnet (0 ms CPU in 20 Sekunden gemessen).
-- **Wecken:** Sobald ein Programm das Mikrofon öffnet, weckt der PC das Handy. Das Handy sendet sofort, ohne auf eine weitere Bestätigung zu warten. Die ersten 10 Sekunden laufen im **Schnellstart**: niedrigste Latenz, und im Studio-Modus das beste Einzelmikrofon, während die Studio-Kette im Hintergrund einschwingt. Danach wird zeitgleich überblendet; die Aufnahme am Handy läuft dabei durch, es entsteht keine Lücke. 5 Sekunden nachdem das Programm das Mikrofon freigegeben hat, kehrt das Handy in den Ruhezustand zurück.
-- Ändert sich die Handy-IP, meldet sich das Handy authentifiziert beim gekoppelten PC (UDP 8126).
-- **Android-Grenze:** Seit Android 14/15 darf ein Mikrofondienst nach einem Neustart des Handys nicht von selbst starten. Es erscheint die Benachrichtigung **„Toaster Mic bereitstellen“**; ein Tipp genügt bis zum nächsten Neustart. Das Öffnen der App startet die Bereitschaft ebenfalls. Akkunutzung für Toaster Mic auf „uneingeschränkt“ stellen.
+1. Beim ersten Mal am PC die Handy-IP eintragen und auf beiden Geräten Always-On einschalten. Die Geräte handeln dabei einen Schlüssel aus und koppeln sich. Das Mikrofon bleibt aus.
+2. Öffnet am PC ein Programm **CABLE Output** (Discord, OBS, …), weckt der PC das Handy. Vier Sekunden nachdem das letzte Programm das Mikrofon freigegeben hat, stoppt die Aufnahme wieder.
+3. Nach Verbindungsabbrüchen, Neustarts, Standby und IP-Wechseln finden sich die Geräte selbst wieder.
+
+- **Anzeige:** Beide Apps zeigen, ob die andere Seite erreichbar ist und ob dort Always-On an ist.
+- **Manueller Start:** Nach **Mikrofon starten** (Handy) oder **Verbinden** (PC) ist der Always-On-Schalter dort ausgeblendet. Nach dem Stoppen ist er wieder da, in der vorherigen Stellung.
+- **Stoppen während Always-On:** Wer die Aufnahme am Handy oder PC stoppt, während ein Programm sie nutzt, hat Ruhe, bis das Programm das Mikrofon freigegeben hat. Erst das nächste Öffnen startet es wieder.
+- **Kopplung:** Das Handy ist mit genau einem PC gekoppelt. Meldet sich ein anderer PC (oder derselbe mit gelöschten Einstellungen), fragt die Handy-App nach: **Alte Kopplung aufheben**. Aufheben geht auch in den Einstellungen beider Apps und wirkt auf beiden Seiten.
+- **Ruhezustand am Handy:** Der kleine Hintergrundprozess `:audio` (ohne Oberfläche) wartet auf dem UDP-Port. Es gibt keine Aufnahme, keinen Wake-Lock, keinen WLAN-Lock und keine Timer. Der PC meldet sich alle 30 Sekunden mit einem kleinen verschlüsselten Paket.
+- **Wecken:** Das Handy sendet sofort nach dem Weckpaket. Die ersten 10 Sekunden laufen im **Schnellstart**: niedrigste Latenz, und im Studio-Modus das beste Einzelmikrofon, während die Studio-Kette im Hintergrund einschwingt.
+- **Android-Grenze:** Ab Android 11 darf ein Mikrofondienst nach einem Neustart des Handys, nach einem **App-Update** oder wenn Android den Dienst beendet hat, nicht von selbst wieder aufnehmen. Es erscheint dann die Benachrichtigung **„Toaster Mic bereitstellen“**; ein Tipp oder das Öffnen der App genügt. Akkunutzung für Toaster Mic auf „uneingeschränkt“ stellen.
+- Damit der PC nach einem Neustart wieder bereit ist, dort **Mit Windows starten** einschalten. Fragt die Windows-Firewall beim ersten Start, Toaster Mic **zulassen**.
+- Handy und PC müssen beide mindestens Version 0.5.2 haben.
 
 ## Latenz und Akku
 
@@ -47,7 +54,7 @@ Einstellung am Handy: **Niedrigste Latenz** (Standard, 5-ms-Pakete, WLAN im Low-
 
 ## Sicherheit
 
-Ephemerer P-256-Schlüsselaustausch, AES-256-GCM für Audio, HMAC-SHA256 für Steuerpakete (Protokoll v3, [docs/PROTOCOL.md](docs/PROTOCOL.md)). Ohne Kopplung kann sich wie bisher jeder PC im lokalen Netz an ein manuell gestartetes Handy anmelden. Nur im vertrauenswürdigen Netz verwenden. Version 0.4 ist nicht kompatibel.
+Ephemerer P-256-Schlüsselaustausch, AES-256-GCM für Audio, HMAC-SHA256 für Steuerpakete; die Always-On-Meldungen gekoppelter Geräte sind zusätzlich verschlüsselt (Protokoll v3, [docs/PROTOCOL.md](docs/PROTOCOL.md)). Ohne Kopplung kann sich wie bisher jeder PC im lokalen Netz an ein manuell gestartetes Handy anmelden. Nur im vertrauenswürdigen Netz verwenden. Version 0.4 ist nicht kompatibel.
 
 ## Bauen und prüfen
 

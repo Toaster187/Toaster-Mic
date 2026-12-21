@@ -1,13 +1,10 @@
 //! Always-On: event-driven detection of programs that record from the
-//! virtual microphone ("CABLE Output"), plus the ANNOUNCE listener.
+//! virtual microphone ("CABLE Output").
 
 use std::collections::HashMap;
-use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-use toaster_core::wire::{self, ANNOUNCE};
-use toaster_core::ControlKey;
 use windows::core::{implement, Interface, Ref, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, PROPERTYKEY};
 use windows::Win32::Media::Audio::*;
@@ -243,42 +240,5 @@ impl Drop for Watched {
             }
             let _ = self.manager.UnregisterSessionNotification(&self.created);
         }
-    }
-}
-
-/// Listens on UDP 8126 for authenticated ANNOUNCE datagrams of the paired
-/// phone. Blocks without timeout; wakes only for received packets. The
-/// pairing can be replaced or removed at any time.
-pub struct AnnounceListener {
-    pairing: Arc<Mutex<Option<(ControlKey, u64)>>>,
-}
-
-impl AnnounceListener {
-    pub fn start(on_announce: impl Fn(Ipv4Addr, u16, u64) + Send + 'static) -> std::io::Result<AnnounceListener> {
-        let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, wire::ANNOUNCE_PORT))?;
-        let pairing: Arc<Mutex<Option<(ControlKey, u64)>>> = Arc::new(Mutex::new(None));
-        let shared = pairing.clone();
-        std::thread::Builder::new().name("toaster-announce".into()).spawn(move || {
-            let mut buf = [0u8; 256];
-            loop {
-                let Ok((n, from)) = socket.recv_from(&mut buf) else { continue };
-                let SocketAddr::V4(from) = from else { continue };
-                let mut guard = shared.lock().unwrap();
-                let Some((key, last)) = guard.as_mut() else { continue };
-                let Some((h, payload)) = key.open(&buf[..n]) else { continue };
-                if h.kind != ANNOUNCE || payload.len() != 2 || h.counter <= *last {
-                    continue;
-                }
-                *last = h.counter;
-                let port = u16::from_le_bytes([payload[0], payload[1]]);
-                drop(guard);
-                on_announce(*from.ip(), port, h.counter);
-            }
-        })?;
-        Ok(AnnounceListener { pairing })
-    }
-
-    pub fn set_pairing(&self, pairing: Option<([u8; 32], u64)>) {
-        *self.pairing.lock().unwrap() = pairing.map(|(s, c)| (ControlKey::new(&s), c));
     }
 }

@@ -1,4 +1,4 @@
-import { Button, LineEdit, Slider, CheckBox, ComboBox, Palette, ScrollView } from "std-widgets.slint";
+import { Button, LineEdit, Slider, CheckBox, ComboBox, Palette, ScrollView, Switch } from "std-widgets.slint";
 
 export global Theme {
     out property <color> bg: #111714;
@@ -46,6 +46,7 @@ export component MainWindow inherits Window {
     default-font-family: "Segoe UI";
 
     in property <image> app-icon;
+    in property <string> version;
     in-out property <bool> settings-page;
 
     // Main page
@@ -60,7 +61,9 @@ export component MainWindow inherits Window {
     in-out property <bool> muted;
     in property <bool> busy;
     in property <bool> connected;
-    in property <bool> always-on-badge;
+    // Always-On: switch on the main page, hidden while connected by hand.
+    in property <bool> always-on;
+    in property <bool> manual;
 
     // Settings page
     in property <[string]> devices;
@@ -68,7 +71,6 @@ export component MainWindow inherits Window {
     in-out property <string> port;
     in-out property <int> buffer-index;
     in-out property <int> noise-index;
-    in-out property <bool> always-on;
     in-out property <bool> autostart;
     in-out property <bool> auto-connect;
     in property <string> pairing-text;
@@ -81,6 +83,8 @@ export component MainWindow inherits Window {
     callback gain-edited(float);
     callback mute-edited(bool);
     callback unpair();
+    callback always-on-toggled(bool);
+    callback host-edited(string);
 
     init => {
         Palette.color-scheme = ColorScheme.dark;
@@ -100,8 +104,30 @@ export component MainWindow inherits Window {
             Rectangle { }
             Button {
                 text: "Einstellungen";
-                enabled: !root.busy && !root.connected;
+                enabled: !root.busy;
                 clicked => { root.open-settings(); }
+            }
+        }
+        if !root.manual: Card {
+            HorizontalLayout {
+                padding: 14px;
+                spacing: 12px;
+                Switch {
+                    checked: root.always-on;
+                    enabled: !root.busy;
+                    toggled => { root.always-on-toggled(self.checked); }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 2px;
+                    Text { text: root.always-on ? "Always-On ist an" : "Always-On ist aus"; font-size: 15px; font-weight: 600; color: root.always-on ? Theme.accent : Theme.text; }
+                    Label {
+                        text: root.always-on
+                            ? "Das Handy-Mikrofon startet von selbst, sobald ein Programm CABLE Output nutzt, und stoppt danach wieder."
+                            : "Auf PC und Handy einschalten: Das Mikrofon startet dann von selbst, wenn ein Programm es braucht.";
+                        font-size: 12px;
+                    }
+                }
             }
         }
         Card {
@@ -127,13 +153,10 @@ export component MainWindow inherits Window {
                 text <=> root.host;
                 enabled: !root.busy && !root.connected;
                 placeholder-text: "z. B. 192.168.1.50";
-                accepted => { root.connect-clicked(); }
+                edited(t) => { root.host-edited(t); }
+                accepted => { if !root.always-on { root.connect-clicked(); } }
             }
             Label { text: root.output-name; }
-            if root.always-on-badge: Label {
-                text: "Always-On: weckt das Handy automatisch, sobald ein Programm CABLE Output verwendet.";
-                color: Theme.accent;
-            }
         }
         Rectangle { vertical-stretch: 1; }
         VerticalLayout {
@@ -184,7 +207,6 @@ export component MainWindow inherits Window {
                 model: ["Aus", "Mittel", "Stark"];
                 current-index <=> root.noise-index;
             }
-            CheckBox { text: "Always-On: Handy automatisch wecken, wenn das Mikrofon verwendet wird"; checked <=> root.always-on; }
             CheckBox { text: "Mit Windows starten (im Infobereich)"; checked <=> root.autostart; }
             CheckBox { text: "Beim Start automatisch verbinden"; checked <=> root.auto-connect; }
             HorizontalLayout {
@@ -202,7 +224,7 @@ export component MainWindow inherits Window {
                 Button { text: "Abbrechen"; clicked => { root.cancel-settings(); } }
                 Button { text: "Speichern"; primary: true; clicked => { root.save-settings(); } }
             }
-            Label { text: "Toaster Mic 0.5.0 · Made with Slint (slint.dev)"; font-size: 11px; }
+            Label { text: "Toaster Mic " + root.version + " · Made with Slint (slint.dev)"; font-size: 11px; }
         }
     }
 }

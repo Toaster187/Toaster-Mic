@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 use toaster_core::phone::Pairing;
 use toaster_core::sim::{SimConfig, SimPhone};
 use toaster_core::Playout;
+use toaster_core::wire::link;
+use toaster_windows::link::{Link, LinkConfig, LinkEvent, LinkStatus};
 use toaster_windows::receiver::{Config, OutputFactory, Receiver, WakeConfig};
 
 struct FakeDevice {
@@ -56,8 +58,8 @@ fn config(phone: SocketAddr) -> Config {
         gain: 1.0,
         muted: false,
         wake: None,
-        pair: None,
         studio: Some(Box::new(toaster_dsp::Studio::new(toaster_dsp::NoiseLevel::Medium))),
+        persistent: false,
     }
 }
 
@@ -103,45 +105,236 @@ fn rapid_connect_disconnect_cycles() {
     let _ = r.shutdown().join();
 }
 
-#[test]
-fn pairing_then_wake_from_standby() {
-    let secret = [9u8; 32];
-    let phone = SimPhone::start(SimConfig { channels: 3, studio: true, always_on: true, fast_start_ms: 300, ..Default::default() }).unwrap();
-    let mut c = config(phone.addr);
-    c.pair = Some((secret, 100));
-    let r = Receiver::start(c, device(None)).unwrap();
-    assert!(wait(Duration::from_secs(5), || r.paired()), "phone acknowledges the pairing");
-    let stored = phone.state.pairing.lock().unwrap().clone().unwrap();
-    assert_eq!(stored.secret, secret);
-    let _ = r.shutdown().join();
-    assert!(wait(Duration::from_secs(5), || phone.state.standby.load(Ordering::Acquire)), "phone returns to standby");
+struct TestLink {
+    link: Link,
+    events: Arc<Mutex<Vec<LinkEvent>>>,
+}
 
-    // Plain offers are ignored in standby.
+impl TestLink {
+    fn start(phone: SocketAddr, secret: [u8; 32], paired: bool, bind_port: u16) -> TestLink {
+        let SocketAddr::V4(phone) = phone else { unreachable!() };
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let link = Link::start(LinkConfig { phone, secret, bind_port, announce_counter: 0, paired }, move |e| sink.lock().unwrap().push(e)).unwrap();
+        TestLink { link, events }
+    }
+    fn reaches(&self, status: LinkStatus) -> bool {
+        wait(Duration::from_secs(8), || self.link.status() == status)
+    }
+    fn saw(&self, event: LinkEvent) -> bool {
+        wait(Duration::from_secs(3), || self.events.lock().unwrap().contains(&event))
+    }
+}
+
+fn free_port() -> u16 {
+    std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+fn always_on_phone(announce_port: u16) -> SimConfig {
+    SimConfig { standby: true, always_on: true, announce_port, ..Default::default() }
+}
+
+fn wake_config(phone: SocketAddr, secret: [u8; 32], counter: u64) -> Config {
+    let mut c = config(phone);
+    c.wake = Some(WakeConfig { secret, counter });
+    c.persistent = true;
+    c
+}
+
+#[test]
+fn first_contact_pairs_then_audio_runs_only_on_demand() {
+    let secret = [9u8; 32];
+    let phone = SimPhone::start(SimConfig { channels: 3, studio: true, fast_start_ms: 300, ..always_on_phone(free_port()) }).unwrap();
+    let l = TestLink::start(phone.addr, secret, false, 0);
+    assert!(l.reaches(LinkStatus::Ready), "both switches on: devices find each other: {:?}", l.link.status());
+    assert!(l.saw(LinkEvent::Paired));
+    assert_eq!(phone.state.pairing.lock().unwrap().as_ref().unwrap().secret, secret);
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(phone.state.packets.load(Ordering::Relaxed), 0, "no audio without demand");
+    assert_eq!(phone.state.woken.load(Ordering::Relaxed), 0);
+
+    // A manual connection does not start a phone that is only in standby.
     let r = Receiver::start(config(phone.addr), device(None)).unwrap();
     std::thread::sleep(Duration::from_millis(1500));
-    assert!(!r.connected(), "standby phone ignores unpaired offers");
+    assert!(!r.connected());
     let _ = r.shutdown().join();
 
-    for counter in [200u64, 2000] {
-        let mut c = config(phone.addr);
-        c.wake = Some(WakeConfig { secret, counter });
-        let started = Instant::now();
-        let r = Receiver::start(c, device(None)).unwrap();
+    for counter in [2_000u64, 4_000] {
+        l.link.set_demand(true);
+        assert!(wait(Duration::from_secs(2), || phone.state.pc_flags.load(Ordering::Relaxed) & link::DEMAND as u32 != 0));
+        let r = Receiver::start(wake_config(phone.addr, secret, counter), device(None)).unwrap();
         assert!(wait(Duration::from_secs(3), || r.connected()), "paired WAKE starts audio");
         let first = r.first_audio_after_ms().unwrap();
         assert!(first < 500, "first audio after {first} ms (loopback)");
-        assert!(started.elapsed() < Duration::from_secs(3));
         assert!(wait(Duration::from_secs(2), || r.status().contains("Studio")), "{}", r.status());
         let _ = r.shutdown().join();
-        assert!(wait(Duration::from_secs(5), || phone.state.standby.load(Ordering::Acquire)));
+        l.link.set_demand(false);
+        assert!(wait(Duration::from_secs(5), || phone.state.standby.load(Ordering::Acquire)), "phone returns to standby");
     }
     assert_eq!(phone.state.woken.load(Ordering::Relaxed), 2);
 
-    let mut c = config(phone.addr);
-    c.wake = Some(WakeConfig { secret, counter: 150 });
-    let r = Receiver::start(c, device(None)).unwrap();
+    let r = Receiver::start(wake_config(phone.addr, secret, 150), device(None)).unwrap();
     std::thread::sleep(Duration::from_millis(1200));
     assert!(!r.connected(), "WAKE with an old counter is rejected");
     let _ = r.shutdown().join();
-    let _ = Pairing { secret, last_counter: 0, pc: None };
+}
+
+#[test]
+fn switches_on_both_sides_are_needed_and_reported() {
+    let (secret, pc_port) = ([5u8; 32], free_port());
+    let phone = SimPhone::start(always_on_phone(pc_port)).unwrap();
+    let l = TestLink::start(phone.addr, secret, false, pc_port);
+    assert_eq!(l.link.local_port(), pc_port);
+    assert!(l.reaches(LinkStatus::Ready));
+
+    phone.state.always_on.store(false, Ordering::Release);
+    assert!(wait(Duration::from_secs(1), || l.link.status() == LinkStatus::PhoneOff), "phone reports its switch at once");
+    let r = Receiver::start(wake_config(phone.addr, secret, 1_000), device(None)).unwrap();
+    std::thread::sleep(Duration::from_millis(800));
+    assert!(!r.connected(), "Always-On off on the phone: no wake-up");
+    let _ = r.shutdown().join();
+
+    phone.state.always_on.store(true, Ordering::Release);
+    assert!(wait(Duration::from_secs(1), || l.link.status() == LinkStatus::Ready));
+
+    assert!(phone.state.pc_flags.load(Ordering::Relaxed) & link::ALWAYS_ON as u32 != 0);
+    drop(l);
+    assert!(wait(Duration::from_secs(2), || phone.state.pc_flags.load(Ordering::Relaxed) == 0), "PC reports its switch at once");
+}
+
+#[test]
+fn phone_reports_changes_even_if_the_fixed_port_is_taken() {
+    let taken = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    let pc_port = taken.local_addr().unwrap().port();
+    let phone = SimPhone::start(always_on_phone(pc_port)).unwrap();
+    let l = TestLink::start(phone.addr, [7; 32], false, pc_port);
+    assert_ne!(l.link.local_port(), pc_port);
+    assert!(l.reaches(LinkStatus::Ready));
+    phone.state.always_on.store(false, Ordering::Release);
+    assert!(wait(Duration::from_secs(1), || l.link.status() == LinkStatus::PhoneOff));
+    // Switched on again: a new process on the phone that does not know the port.
+    let (port, pairing) = (phone.addr.port(), phone.state.pairing.lock().unwrap().clone());
+    drop(phone);
+    let _phone = SimPhone::start(SimConfig { port, pairing, ..always_on_phone(pc_port) }).unwrap();
+    assert!(l.reaches(LinkStatus::Ready));
+}
+
+#[test]
+fn stop_on_the_phone_holds_until_the_program_releases_the_microphone() {
+    let (secret, pc_port) = ([6u8; 32], free_port());
+    let phone = SimPhone::start(always_on_phone(pc_port)).unwrap();
+    let l = TestLink::start(phone.addr, secret, false, pc_port);
+    assert!(l.reaches(LinkStatus::Ready));
+    l.link.set_demand(true);
+    let r = Receiver::start(wake_config(phone.addr, secret, 1_000), device(None)).unwrap();
+    assert!(wait(Duration::from_secs(3), || r.connected()));
+    phone.state.stop_pressed.store(true, Ordering::Release);
+    assert!(l.reaches(LinkStatus::Paused));
+    std::thread::sleep(Duration::from_millis(1200));
+    assert_eq!(phone.state.woken.load(Ordering::Relaxed), 1, "WAKE does not restart a stopped microphone");
+    let _ = r.shutdown().join();
+    l.link.set_demand(false);
+    assert!(l.reaches(LinkStatus::Ready), "ready for the next program");
+}
+
+#[test]
+fn foreign_pairing_is_reported_and_solved_on_the_phone() {
+    let old = Pairing { secret: [1; 32], last_counter: 0, pc: None };
+    let phone = SimPhone::start(SimConfig { pairing: Some(old), ..always_on_phone(free_port()) }).unwrap();
+    let l = TestLink::start(phone.addr, [2; 32], false, 0);
+    assert!(l.reaches(LinkStatus::OtherPc), "refusal is visible instead of silence");
+    assert_eq!(phone.state.pair_requests.load(Ordering::Relaxed), 1);
+    phone.state.unpair_pressed.store(true, Ordering::Release);
+    assert!(l.reaches(LinkStatus::Ready), "pairs by itself afterwards");
+}
+
+#[test]
+fn unpairing_reaches_the_other_side() {
+    let (secret, pc_port) = ([8u8; 32], free_port());
+    let phone = SimPhone::start(always_on_phone(pc_port)).unwrap();
+    let l = TestLink::start(phone.addr, secret, false, pc_port);
+    assert!(l.reaches(LinkStatus::Ready));
+    phone.state.unpair_pressed.store(true, Ordering::Release);
+    assert!(l.saw(LinkEvent::Unpaired));
+    drop(l);
+
+    let l = TestLink::start(phone.addr, secret, false, pc_port);
+    assert!(l.reaches(LinkStatus::Ready), "can be paired again");
+    drop(l);
+    let SocketAddr::V4(addr) = phone.addr else { unreachable!() };
+    toaster_windows::link::send_unpair(addr, &secret);
+    assert!(wait(Duration::from_secs(2), || phone.state.pairing.lock().unwrap().is_none()));
+}
+
+#[test]
+fn reconnects_by_itself_after_restarts_on_either_side() {
+    let (secret, pc_port) = ([4u8; 32], free_port());
+    let phone = SimPhone::start(always_on_phone(pc_port)).unwrap();
+    let port = phone.addr.port();
+    let l = TestLink::start(phone.addr, secret, false, pc_port);
+    assert!(l.reaches(LinkStatus::Ready));
+    let stored = phone.state.pairing.lock().unwrap().clone();
+    drop(phone);
+    // PC restarts while the phone is away; "paired" comes from its settings.
+    drop(l);
+    let l = TestLink::start(format!("127.0.0.1:{port}").parse().unwrap(), secret, true, pc_port);
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(l.link.status(), LinkStatus::Unreachable);
+    let phone = SimPhone::start(SimConfig { port, pairing: stored, ..always_on_phone(pc_port) }).unwrap();
+    assert!(wait(Duration::from_secs(2), || l.link.status() == LinkStatus::Ready), "phone is back");
+    drop(phone);
+    // The app was reinstalled: the phone forgot the pairing.
+    let phone = SimPhone::start(SimConfig { port, ..always_on_phone(pc_port) }).unwrap();
+    l.link.set_demand(true);
+    assert!(wait(Duration::from_secs(12), || phone.state.pairing.lock().unwrap().is_some()), "pairs again without a tap");
+    assert!(l.reaches(LinkStatus::Ready));
+}
+
+#[test]
+fn phone_with_a_new_address_reports_itself() {
+    let (secret, pc_port) = ([3u8; 32], free_port());
+    let dead: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+    let l = TestLink::start(dead, secret, true, pc_port);
+    let pairing = Pairing { secret, last_counter: 0, pc: Some(Ipv4Addr::LOCALHOST.into()) };
+    let phone = SimPhone::start(SimConfig { pairing: Some(pairing), ..always_on_phone(pc_port) }).unwrap();
+    let SocketAddr::V4(addr) = phone.addr else { unreachable!() };
+    assert!(l.reaches(LinkStatus::Ready));
+    assert!(l.saw(LinkEvent::Address(addr)));
+    assert_eq!(l.link.phone(), addr);
+}
+
+#[test]
+fn persistent_receiver_follows_a_new_phone_address() {
+    let phone = SimPhone::start(SimConfig::default()).unwrap();
+    // Start against an address where nothing answers (old IP / port).
+    let dead = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let mut c = config(dead.local_addr().unwrap());
+    c.persistent = true;
+    let r = Receiver::start(c, device(None)).unwrap();
+    std::thread::sleep(Duration::from_millis(800));
+    assert!(!r.connected());
+    let std::net::SocketAddr::V4(target) = phone.addr else { unreachable!() };
+    r.set_phone(target);
+    assert!(wait(Duration::from_secs(4), || r.connected()), "switches to the new address without reconnecting: {}", r.status());
+    assert_eq!(r.phone(), target);
+    let _ = r.shutdown().join();
+}
+
+#[test]
+fn persistent_wake_keeps_trying_until_the_phone_appears() {
+    let secret = [6u8; 32];
+    // Reserve a port, then start the phone there only after the PC began waking.
+    let port = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let mut c = config(addr);
+    c.wake = Some(WakeConfig { secret, counter: 1_000 });
+    c.persistent = true;
+    let r = Receiver::start(c, device(None)).unwrap();
+    std::thread::sleep(Duration::from_millis(1500));
+    let pairing = Pairing { secret, last_counter: 0, pc: None };
+    let phone = SimPhone::start(SimConfig { port, standby: true, always_on: true, pairing: Some(pairing), ..Default::default() }).unwrap();
+    assert!(wait(Duration::from_secs(4), || r.connected()), "late phone is woken: {}", r.status());
+    assert!(phone.state.woken.load(Ordering::Relaxed) >= 1);
+    assert!(r.next_wake_counter().unwrap() > 1_000, "counters advance");
+    let _ = r.shutdown().join();
 }
