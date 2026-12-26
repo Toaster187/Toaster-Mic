@@ -1,4 +1,4 @@
-# Toaster Mic 0.5.2 (Android + Windows, Rust)
+# Toaster Mic 0.6.0 (Android + Windows, Rust)
 
 WLAN-Mikrofon: das Handy nimmt auf, der PC spielt das Signal in VB-CABLE ab, und jedes Programm nutzt **CABLE Output** als Mikrofon. Beide Apps sind ab 0.5 in Rust geschrieben und auf geringen Akku-, CPU- und Speicherbedarf im Hintergrund ausgelegt. Android 9+, Windows 10/11 x64.
 
@@ -41,12 +41,14 @@ Auf Handy **und** PC gibt es einen Schalter ganz oben auf der Hauptseite (am PC 
 - **Anzeige:** Beide Apps zeigen, ob die andere Seite erreichbar ist und ob dort Always-On an ist.
 - **Manueller Start:** Nach **Mikrofon starten** (Handy) oder **Verbinden** (PC) ist der Always-On-Schalter dort ausgeblendet. Nach dem Stoppen ist er wieder da, in der vorherigen Stellung.
 - **Stoppen während Always-On:** Wer die Aufnahme am Handy oder PC stoppt, während ein Programm sie nutzt, hat Ruhe, bis das Programm das Mikrofon freigegeben hat. Erst das nächste Öffnen startet es wieder.
-- **Kopplung:** Das Handy ist mit genau einem PC gekoppelt. Meldet sich ein anderer PC (oder derselbe mit gelöschten Einstellungen), fragt die Handy-App nach: **Alte Kopplung aufheben**. Aufheben geht auch in den Einstellungen beider Apps und wirkt auf beiden Seiten.
+- **Mehrere PCs:** Ein Handy kann mit beliebig vielen PCs gekoppelt sein. Der erste PC koppelt sich von selbst. Bei jedem weiteren fragt das Handy (Hinweis in der App und als Benachrichtigung), ob du ihn **zulassen** willst. Sobald du am Handy einmal einen PC entfernt hast, fragt es immer, auch bei leerer Liste. Nach **Ablehnen** fragt der PC erst wieder, wenn dort Always-On aus- und eingeschaltet wurde.
+- **Gekoppelte PCs:** Der gleichnamige Knopf auf der Hauptseite der Handy-App zeigt alle PCs mit Namen und Zustand. Dort lässt sich jeder PC **umbenennen**, mit **Darf das Mikrofon einschalten** pausieren (er bleibt gekoppelt) oder **entfernen**. Am PC geht das Aufheben weiterhin in den Einstellungen; beides wirkt auf beiden Seiten.
+- **Gleichzeitig:** Brauchen mehrere PCs das Mikrofon, bekommt es der PC, bei dem es zuletzt angefordert wurde. Der andere zeigt das an und macht von selbst weiter, sobald der neuere fertig ist.
 - **Ruhezustand am Handy:** Der kleine Hintergrundprozess `:audio` (ohne Oberfläche) wartet auf dem UDP-Port. Es gibt keine Aufnahme, keinen Wake-Lock, keinen WLAN-Lock und keine Timer. Der PC meldet sich alle 30 Sekunden mit einem kleinen verschlüsselten Paket.
 - **Wecken:** Das Handy sendet sofort nach dem Weckpaket. Die ersten 10 Sekunden laufen im **Schnellstart**: niedrigste Latenz, und im Studio-Modus das beste Einzelmikrofon, während die Studio-Kette im Hintergrund einschwingt.
 - **Android-Grenze:** Ab Android 11 darf ein Mikrofondienst nach einem Neustart des Handys, nach einem **App-Update** oder wenn Android den Dienst beendet hat, nicht von selbst wieder aufnehmen. Es erscheint dann die Benachrichtigung **„Toaster Mic bereitstellen“**; ein Tipp oder das Öffnen der App genügt. Akkunutzung für Toaster Mic auf „uneingeschränkt“ stellen.
 - Damit der PC nach einem Neustart wieder bereit ist, dort **Mit Windows starten** einschalten. Fragt die Windows-Firewall beim ersten Start, Toaster Mic **zulassen**.
-- Handy und PC müssen beide mindestens Version 0.5.2 haben.
+- Handy und PC müssen beide mindestens Version 0.5.2 haben, für mehrere PCs das Handy mindestens 0.6. Ein PC mit 0.5.2 funktioniert mit einem Handy ab 0.6, aber ohne Namen und mit älteren Hinweistexten.
 
 ## Latenz und Akku
 

@@ -4667,7 +4667,7 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
 name = "toaster-android-audio"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "jni 0.21.1",
  "libc",
@@ -4679,7 +4679,7 @@ dependencies = [
 
 [[package]]
 name = "toaster-android-engine"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "jni 0.21.1",
  "libc",
@@ -4691,7 +4691,7 @@ dependencies = [
 
 [[package]]
 name = "toaster-android-ui"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "android-activity 0.6.1",
  "jni 0.21.1",
@@ -4706,7 +4706,7 @@ dependencies = [
 
 [[package]]
 name = "toaster-core"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "aes-gcm",
  "hmac",
@@ -4717,7 +4717,7 @@ dependencies = [
 
 [[package]]
 name = "toaster-dsp"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "nnnoiseless",
  "realfft",
@@ -4726,7 +4726,7 @@ dependencies = [
 
 [[package]]
 name = "toaster-probe"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "toaster-core",
  "toaster-windows",
@@ -4735,7 +4735,7 @@ dependencies = [
 
 [[package]]
 name = "toaster-windows"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "serde",
  "serde_json",

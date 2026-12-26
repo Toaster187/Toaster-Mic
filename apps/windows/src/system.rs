@@ -103,3 +103,15 @@ pub fn apply_window_icons() {
 pub fn hstring(s: &str) -> HSTRING {
     HSTRING::from(s)
 }
+
+/// Name of this computer as Windows shows it.
+pub fn computer_name() -> String {
+    use windows::core::PWSTR;
+    use windows::Win32::System::SystemInformation::{ComputerNamePhysicalDnsHostname, GetComputerNameExW};
+    let mut buf = [0u16; 256];
+    let mut len = buf.len() as u32;
+    let name = unsafe { GetComputerNameExW(ComputerNamePhysicalDnsHostname, Some(PWSTR(buf.as_mut_ptr())), &mut len) }
+        .map(|_| String::from_utf16_lossy(&buf[..len as usize]))
+        .unwrap_or_default();
+    if name.is_empty() { std::env::var("COMPUTERNAME").unwrap_or_default() } else { name }
+}

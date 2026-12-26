@@ -1,10 +1,12 @@
-//! `settings.json` (written by the UI) and `pairing.json` (written by the
-//! engine) in the app's private files directory.
+//! `settings.json` (written by the UI), `pairing.json` and `pcs.json` (written
+//! by the engine, by the UI only while no engine runs) in the app's private
+//! files directory.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use toaster_core::phone::Pairing;
+use toaster_core::phone::{Pairing, PcCommand};
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
@@ -46,6 +48,8 @@ pub struct PhoneSettings {
     pub live: bool,
     pub always_on: bool,
     pub calibration: Option<Calibration>,
+    /// Names the user gave to paired PCs, by [`Pairing::id`].
+    pub pc_names: BTreeMap<u32, String>,
 }
 
 impl Default for PhoneSettings {
@@ -62,6 +66,7 @@ impl Default for PhoneSettings {
             live: false,
             always_on: false,
             calibration: None,
+            pc_names: BTreeMap::new(),
         }
     }
 }
@@ -106,14 +111,36 @@ impl Calibration {
     }
 }
 
-/// Engine-owned: pairing with the PC plus the ANNOUNCE counter.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+struct StoredPc {
+    secret: String,
+    last_counter: u64,
+    pc: Option<String>,
+    name: String,
+    blocked: bool,
+}
+
+/// The paired PCs plus the ANNOUNCE counter.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
 #[serde(default)]
 pub struct PairingFile {
-    pub secret: String,
-    pub last_counter: u64,
-    pub pc: Option<String>,
+    pcs: Vec<StoredPc>,
+    /// Ids of removed PCs: they have to ask again.
+    pub removed: Vec<u32>,
     pub announce_counter: u64,
+    /// The only PC of versions before 0.6.
+    #[serde(skip_serializing)]
+    secret: String,
+    #[serde(skip_serializing)]
+    last_counter: u64,
+    #[serde(skip_serializing)]
+    pc: Option<String>,
+}
+
+fn secret_bytes(hex: &str) -> Option<[u8; 32]> {
+    let bytes: Option<Vec<u8>> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok()).collect();
+    bytes?.try_into().ok()
 }
 
 impl PairingFile {
@@ -121,28 +148,92 @@ impl PairingFile {
         files.join("pairing.json")
     }
     pub fn load(files: &Path) -> PairingFile {
-        read_json(&Self::path(files)).unwrap_or_default()
+        let mut f: PairingFile = read_json(&Self::path(files)).unwrap_or_default();
+        let old = StoredPc { secret: std::mem::take(&mut f.secret), last_counter: f.last_counter, pc: f.pc.take(), ..Default::default() };
+        f.last_counter = 0;
+        if f.pcs.is_empty() && !old.secret.is_empty() {
+            f.pcs.push(old);
+        }
+        f
     }
     pub fn save(&self, files: &Path) -> std::io::Result<()> {
         write_json(&Self::path(files), self)
     }
-    pub fn pairing(&self) -> Option<Pairing> {
-        let bytes: Vec<u8> = (0..self.secret.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(self.secret.get(i..i + 2)?, 16).ok())
-            .collect::<Option<Vec<u8>>>()?;
-        let secret: [u8; 32] = bytes.try_into().ok()?;
-        Some(Pairing { secret, last_counter: self.last_counter, pc: self.pc.as_ref().and_then(|p| p.parse().ok()) })
+    pub fn pairings(&self) -> Vec<Pairing> {
+        self.pcs
+            .iter()
+            .filter_map(|p| {
+                Some(Pairing {
+                    secret: secret_bytes(&p.secret)?,
+                    last_counter: p.last_counter,
+                    pc: p.pc.as_ref().and_then(|ip| ip.parse().ok()),
+                    name: p.name.clone(),
+                    blocked: p.blocked,
+                })
+            })
+            .collect()
     }
-    pub fn set(&mut self, p: Option<&Pairing>) {
-        match p {
-            Some(p) => {
-                self.secret = p.secret.iter().map(|b| format!("{b:02x}")).collect();
-                self.last_counter = p.last_counter;
-                self.pc = p.pc.map(|ip| ip.to_string());
-            }
-            None => *self = PairingFile { announce_counter: self.announce_counter, ..Default::default() },
-        }
+    pub fn set(&mut self, pairings: &[Pairing]) {
+        self.pcs = pairings
+            .iter()
+            .map(|p| StoredPc {
+                secret: p.secret.iter().map(|b| format!("{b:02x}")).collect(),
+                last_counter: p.last_counter,
+                pc: p.pc.map(|ip| ip.to_string()),
+                name: p.name.clone(),
+                blocked: p.blocked,
+            })
+            .collect();
+    }
+    /// Applies a decision of the user while no engine runs.
+    pub fn command(&mut self, command: PcCommand) {
+        let mut phone = toaster_core::phone::PhoneControl::new(self.pairings());
+        phone.removed = std::mem::take(&mut self.removed);
+        phone.command(command, &mut Vec::new());
+        self.set(&phone.pairings());
+        self.removed = phone.removed;
+    }
+}
+
+/// Live state of one paired PC.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct PcLive {
+    pub id: u32,
+    /// Unix time in seconds of the last report, 0: never.
+    pub seen: u64,
+    /// Bits of `toaster_core::wire::link` from that report.
+    pub flags: u8,
+}
+
+/// Another PC wants to pair.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct PcRequest {
+    pub id: u32,
+    pub name: String,
+    pub ip: String,
+}
+
+/// What the engine knows about the PCs right now, for the UI.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct PcsFile {
+    pub pcs: Vec<PcLive>,
+    /// Id of the PC that gets the audio, 0: none.
+    pub active: u32,
+    pub request: Option<PcRequest>,
+}
+
+impl PcsFile {
+    pub fn load(files: &Path) -> PcsFile {
+        read_json(&files.join("pcs.json")).unwrap_or_default()
+    }
+    pub fn save(&self, files: &Path) -> std::io::Result<()> {
+        write_json(&files.join("pcs.json"), self)
+    }
+    pub fn pc(&self, id: u32) -> Option<&PcLive> {
+        self.pcs.iter().find(|p| p.id == id)
     }
 }
 
@@ -154,16 +245,32 @@ mod tests {
     fn settings_and_pairing_roundtrip() {
         let dir = std::env::temp_dir().join(format!("tm-settings-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let s = PhoneSettings { mode: Mode::Studio, live: true, gain: 150, ..Default::default() };
+        let s = PhoneSettings { mode: Mode::Studio, live: true, gain: 150, pc_names: [(5, "Zuhause".to_string())].into(), ..Default::default() };
         s.save(&dir).unwrap();
         assert_eq!(PhoneSettings::load(&dir), s);
         let mut pf = PairingFile::default();
-        let p = Pairing { secret: [7; 32], last_counter: 42, pc: Some("192.168.1.2".parse().unwrap()) };
-        pf.set(Some(&p));
+        let a = Pairing { last_counter: 42, pc: Some("192.168.1.2".parse().unwrap()), name: "Büro".into(), ..Pairing::new([7; 32]) };
+        let b = Pairing::new([8; 32]);
+        pf.set(&[a.clone(), b.clone()]);
         pf.save(&dir).unwrap();
-        assert_eq!(PairingFile::load(&dir).pairing(), Some(p));
-        pf.set(None);
-        assert!(pf.pairing().is_none());
+        let mut pf = PairingFile::load(&dir);
+        assert_eq!(pf.pairings(), [a.clone(), b.clone()]);
+        pf.command(PcCommand::Block(b.id(), true));
+        pf.command(PcCommand::Remove(a.id()));
+        assert_eq!(pf.pairings(), [Pairing { blocked: true, ..b }]);
+        assert_eq!(pf.removed, [a.id()]);
+
+        let live = PcsFile { pcs: vec![PcLive { id: 5, seen: 9, flags: 3 }], active: 5, request: Some(PcRequest { id: 6, name: "\"x\"".into(), ip: "1.2.3.4".into() }) };
+        live.save(&dir).unwrap();
+        assert_eq!(PcsFile::load(&dir), live);
+
+        // The single pairing of 0.5 is kept.
+        let old = format!(r#"{{"secret":"{}","last_counter":42,"pc":"192.168.1.2","announce_counter":9}}"#, "07".repeat(32));
+        std::fs::write(PairingFile::path(&dir), old).unwrap();
+        let pf = PairingFile::load(&dir);
+        assert_eq!(pf.pairings(), [Pairing { name: String::new(), ..a.clone() }]);
+        pf.save(&dir).unwrap();
+        assert_eq!(PairingFile::load(&dir), pf);
         std::fs::remove_dir_all(&dir).ok();
     }
 

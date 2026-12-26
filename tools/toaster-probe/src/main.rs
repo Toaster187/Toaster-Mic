@@ -6,7 +6,7 @@
 //!   toaster-probe pc      --host IP [--port N] [--seconds N]  (receiver, no audio device)
 //!                         [--secret HEX --wake --counter N]
 //!   toaster-probe link    --host IP --secret HEX [--port N] [--paired] [--demand]
-//!                         [--seconds N]              (Always-On contact, no audio)
+//!                         [--name PC] [--bind-port N] [--seconds N]              (Always-On contact, no audio)
 //!   toaster-probe capture [--name "CABLE Output"] [--seconds N]   (Windows)
 //!   toaster-probe devices                                       (Windows)
 
@@ -50,7 +50,7 @@ fn unhex(s: &str) -> Option<[u8; 32]> {
 }
 
 fn phone(args: &[String]) {
-    let pairing = arg(args, "--secret").and_then(|s| unhex(&s)).map(|secret| Pairing { secret, last_counter: 0, pc: None });
+    let pairing = arg(args, "--secret").and_then(|s| unhex(&s)).map(Pairing::new);
     let config = SimConfig {
         bind: arg(args, "--bind").and_then(|s| s.parse().ok()).unwrap_or(Ipv4Addr::UNSPECIFIED),
         port: arg(args, "--port").and_then(|s| s.parse().ok()).unwrap_or(toaster_core::wire::PHONE_PORT),
@@ -59,7 +59,7 @@ fn phone(args: &[String]) {
         profile: Profile::from_index(arg(args, "--profile").and_then(|s| s.parse().ok()).unwrap_or(0)),
         standby: flag(args, "--standby"),
         always_on: flag(args, "--always-on") || flag(args, "--standby"),
-        pairing,
+        pairings: pairing.into_iter().collect(),
         ..Default::default()
     };
     let seconds: u64 = arg(args, "--seconds").and_then(|s| s.parse().ok()).unwrap_or(3600);
@@ -253,9 +253,10 @@ fn link(args: &[String]) {
     let config = LinkConfig {
         phone: std::net::SocketAddrV4::new(host, port),
         secret: arg(args, "--secret").and_then(|s| unhex(&s)).expect("--secret HEX"),
-        bind_port: toaster_core::wire::ANNOUNCE_PORT,
+        bind_port: arg(args, "--bind-port").and_then(|s| s.parse().ok()).unwrap_or(toaster_core::wire::ANNOUNCE_PORT),
         announce_counter: 0,
         paired: flag(args, "--paired"),
+        name: arg(args, "--name").unwrap_or_else(|| "toaster-probe".into()),
     };
     let start = Instant::now();
     let l = Link::start(config, move |e| println!("{:>6} ms {e:?}", start.elapsed().as_millis())).expect("UDP");

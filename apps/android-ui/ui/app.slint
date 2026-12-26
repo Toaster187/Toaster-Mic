@@ -52,9 +52,17 @@ component Segment inherits Rectangle {
     }
 }
 
+export struct PcItem {
+    id: int,
+    name: string,
+    state: string,
+    online: bool,
+    blocked: bool,
+}
+
 export component AppWindow inherits Window {
     background: Theme.bg;
-    in-out property <int> page; // 0 main, 1 settings, 2 calibration
+    in-out property <int> page; // 0 main, 1 settings, 2 calibration, 3 paired PCs
 
     // Main
     in property <string> status: "Bereit";
@@ -73,8 +81,14 @@ export component AppWindow inherits Window {
     in property <string> always-on-state;
     // Microphone started with the button: no Always-On switch.
     in property <bool> manual;
-    in property <bool> paired;
-    in property <string> pair-request;
+    in property <[PcItem]> pcs;
+    // Another PC wants to pair (0: none).
+    in property <int> request-id;
+    in property <string> request-text;
+    // Paired PCs: row that is being renamed or removed.
+    in-out property <int> edit-id;
+    in-out property <int> remove-id;
+    property <int> pcs-back;
     in property <string> hint;
 
     // Settings
@@ -103,7 +117,10 @@ export component AppWindow inherits Window {
     callback set-mono-mic(int);
     callback set-live(bool);
     callback set-always-on(bool);
-    callback unpair();
+    callback pc-answer(int, bool);
+    callback pc-block(int, bool);
+    callback pc-remove(int);
+    callback pc-rename(int, string);
     callback open-settings();
     callback close-settings();
     callback gain-edited(float);
@@ -129,6 +146,23 @@ export component AppWindow inherits Window {
                 Rectangle { }
                 Button { text: "Einstellungen"; clicked => { root.open-settings(); } }
             }
+            if root.request-id != 0: Rectangle {
+                background: Theme.card;
+                border-radius: 10px;
+                border-width: 1px;
+                border-color: Theme.error;
+                VerticalLayout {
+                    padding: 14px;
+                    spacing: 10px;
+                    Text { text: root.request-text; font-size: 16px; font-weight: 600; color: Theme.text; wrap: word-wrap; }
+                    Label { text: "Danach darf dieser PC das Mikrofon über Always-On selbst einschalten."; font-size: 13px; }
+                    HorizontalLayout {
+                        spacing: 12px;
+                        Button { text: "Ablehnen"; horizontal-stretch: 1; clicked => { root.pc-answer(root.request-id, false); } }
+                        Button { text: "Zulassen"; primary: true; horizontal-stretch: 1; clicked => { root.pc-answer(root.request-id, true); } }
+                    }
+                }
+            }
             // Always-On: hidden while the microphone was started by hand.
             if !root.manual: Rectangle {
                 background: Theme.card;
@@ -144,11 +178,13 @@ export component AppWindow inherits Window {
                         spacing: 2px;
                         Text { text: "Always-On"; font-size: 18px; font-weight: 700; color: root.always-on ? Theme.accent : Theme.text; }
                         Label { text: root.always-on-state; font-size: 13px; }
-                        if root.pair-request != "": Text { text: root.pair-request; font-size: 13px; color: Theme.error; wrap: word-wrap; }
-                        if root.pair-request != "": Button { text: "Alte Kopplung aufheben"; clicked => { root.unpair(); } }
                     }
                     Switch { checked: root.always-on; toggled => { root.set-always-on(self.checked); } }
                 }
+            }
+            if root.pcs.length > 0: Button {
+                text: "Gekoppelte PCs (" + root.pcs.length + ")";
+                clicked => { root.pcs-back = 0; root.page = 3; }
             }
             Rectangle {
                 background: Theme.card;
@@ -243,10 +279,10 @@ export component AppWindow inherits Window {
                 clicked => { root.open-dnd(); }
             }
             Button { text: "Akkueinstellungen (uneingeschränkt empfohlen)"; clicked => { root.open-battery(); } }
-            if root.paired: Button { text: "Kopplung mit dem PC aufheben"; clicked => { root.unpair(); } }
+            Button { text: "Gekoppelte PCs (" + root.pcs.length + ")"; clicked => { root.pcs-back = 1; root.page = 3; } }
             if root.settings-error != "": Text { text: root.settings-error; color: Theme.error; wrap: word-wrap; }
             Button { text: "Fertig"; primary: true; clicked => { root.close-settings(); } }
-            Label { text: "Toaster Mic 0.5.2 · Made with Slint (slint.dev)"; font-size: 11px; }
+            Label { text: "Toaster Mic 0.6.0 · Made with Slint (slint.dev)"; font-size: 11px; }
         }
     }
 
@@ -261,5 +297,58 @@ export component AppWindow inherits Window {
         Rectangle { vertical-stretch: 1; }
         Button { text: root.cal-button; primary: true; enabled: !root.cal-busy; clicked => { root.cal-measure(); } }
         Button { text: "Abbrechen"; enabled: !root.cal-busy; clicked => { root.cal-close(); } }
+    }
+
+    if page == 3: ScrollView {
+        VerticalLayout {
+            padding: 22px;
+            padding-top: root.safe-area-insets.top + 16px;
+            padding-bottom: root.safe-area-insets.bottom + 16px;
+            spacing: 12px;
+            alignment: start;
+            Text { text: "Gekoppelte PCs"; font-size: 26px; font-weight: 700; color: Theme.text; }
+            Label {
+                text: root.pcs.length == 0
+                    ? "Noch kein PC gekoppelt. Am PC Always-On einschalten und dort die Handy-IP eintragen."
+                    : "Brauchen mehrere PCs das Mikrofon, bekommt es der PC, der es zuletzt angefordert hat.";
+                font-size: 13px;
+            }
+            for pc in root.pcs: Rectangle {
+                background: Theme.card;
+                border-radius: 10px;
+                VerticalLayout {
+                    padding: 14px;
+                    spacing: 8px;
+                    if root.edit-id != pc.id: Text { text: pc.name; font-size: 18px; font-weight: 700; color: Theme.text; wrap: word-wrap; }
+                    if root.edit-id == pc.id: VerticalLayout {
+                        spacing: 8px;
+                        name := LineEdit { text: pc.name; accepted(t) => { root.pc-rename(pc.id, t); root.edit-id = 0; } }
+                        HorizontalLayout {
+                            spacing: 12px;
+                            Button { text: "Abbrechen"; horizontal-stretch: 1; clicked => { root.edit-id = 0; } }
+                            Button { text: "Speichern"; primary: true; horizontal-stretch: 1; clicked => { root.pc-rename(pc.id, name.text); root.edit-id = 0; } }
+                        }
+                    }
+                    Label { text: pc.state; font-size: 13px; color: pc.online ? Theme.accent : Theme.muted; }
+                    HorizontalLayout {
+                        spacing: 12px;
+                        Switch { checked: !pc.blocked; toggled => { root.pc-block(pc.id, !self.checked); } }
+                        Text { text: "Darf das Mikrofon einschalten"; color: Theme.text; font-size: 15px; wrap: word-wrap; vertical-alignment: center; horizontal-stretch: 1; }
+                    }
+                    if root.remove-id == pc.id: Text { text: "Kopplung wirklich entfernen?"; font-size: 15px; color: Theme.error; wrap: word-wrap; }
+                    if root.remove-id == pc.id: HorizontalLayout {
+                        spacing: 12px;
+                        Button { text: "Abbrechen"; horizontal-stretch: 1; clicked => { root.remove-id = 0; } }
+                        Button { text: "Entfernen"; primary: true; horizontal-stretch: 1; clicked => { root.pc-remove(pc.id); root.remove-id = 0; } }
+                    }
+                    if root.remove-id != pc.id && root.edit-id != pc.id: HorizontalLayout {
+                        spacing: 12px;
+                        Button { text: "Umbenennen"; horizontal-stretch: 1; clicked => { root.remove-id = 0; root.edit-id = pc.id; } }
+                        Button { text: "Entfernen"; horizontal-stretch: 1; clicked => { root.edit-id = 0; root.remove-id = pc.id; } }
+                    }
+                }
+            }
+            Button { text: "Fertig"; primary: true; clicked => { root.edit-id = 0; root.remove-id = 0; root.page = root.pcs-back; } }
+        }
     }
 }

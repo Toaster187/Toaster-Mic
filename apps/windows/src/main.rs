@@ -37,6 +37,8 @@ mod app {
     /// released it (programs reopen it when their settings change).
     const LINGER: Duration = Duration::from_secs(4);
 
+    const UNPAIRED_TEXT: &str = "Die Kopplung wurde am Handy aufgehoben. Always-On ist aus.";
+
     struct Tray {
         icon: TrayIcon,
         menu: Menu,
@@ -56,6 +58,8 @@ mod app {
         manual: bool,
         /// Connect again by hand once the current receiver has shut down.
         reconnect: bool,
+        /// The phone removed this PC: say so once disconnected.
+        unpaired: bool,
         /// Phone address the receiver used at the last tick.
         seen_phone: Option<Ipv4Addr>,
         busy: bool,
@@ -117,6 +121,7 @@ mod app {
             receiver: None,
             manual: false,
             reconnect: false,
+            unpaired: false,
             seen_phone: None,
             busy: false,
             quitting: false,
@@ -524,16 +529,25 @@ mod app {
                 bind_port: toaster_core::wire::ANNOUNCE_PORT,
                 announce_counter: pairing.announce_counter,
                 paired: pairing.acked,
+                name: system::computer_name(),
             };
             match Link::start(config, |e| post(move |a| a.on_link(e))) {
                 Ok(l) => {
-                    l.set_demand(self.mic_in_use);
                     self.link = Some(l);
+                    self.report_demand();
                 }
                 Err(e) => {
                     self.auto_error = Some(format!("Netzwerk: {e}"));
                     self.retry_later();
                 }
+            }
+        }
+
+        /// Tells the phone whether the microphone is needed here: a program
+        /// records, or the user connected by hand.
+        fn report_demand(&self) {
+            if let Some(l) = &self.link {
+                l.set_demand(self.mic_in_use || self.manual);
             }
         }
 
@@ -546,9 +560,7 @@ mod app {
             if !in_use {
                 self.held = false;
             }
-            if let Some(l) = &self.link {
-                l.set_demand(in_use);
-            }
+            self.report_demand();
             self.update_auto();
         }
 
@@ -569,7 +581,13 @@ mod app {
                     self.settings.pairing = None;
                     self.ui.set_pairing_text(self.pairing_text().into());
                     self.set_always_on(false);
-                    self.ui.set_status("Die Kopplung wurde am Handy aufgehoben. Always-On ist aus.".into());
+                    // Also ends a connection made by hand; it would only search from now on.
+                    self.disconnect();
+                    if self.busy {
+                        self.unpaired = true; // shown once disconnected
+                    } else {
+                        self.ui.set_status(UNPAIRED_TEXT.into());
+                    }
                     return;
                 }
                 LinkEvent::Address(addr) => {
@@ -605,7 +623,7 @@ mod app {
                 if self.manual {
                     return;
                 }
-                let refused = matches!(status, None | Some(LinkStatus::PhoneOff | LinkStatus::Paused | LinkStatus::OtherPc));
+                let refused = !matches!(status, Some(LinkStatus::Ready | LinkStatus::Unreachable));
                 if refused || self.held {
                     self.disconnect();
                 } else if self.mic_in_use {
@@ -645,7 +663,10 @@ mod app {
                 Some(LinkStatus::Unreachable) => {
                     format!("Always-On · warte auf das Handy ({host}). Always-On auch am Handy einschalten.")
                 }
-                Some(LinkStatus::OtherPc) => "Das Handy ist noch mit einem anderen PC gekoppelt. Am Handy „Kopplung aufheben“ tippen.".into(),
+                Some(LinkStatus::Asking) => "Das Handy fragt nach: Bitte diesen PC in der Handy-App zulassen.".into(),
+                Some(LinkStatus::Denied) => "Am Handy abgelehnt. Always-On hier aus- und wieder einschalten, um neu zu fragen.".into(),
+                Some(LinkStatus::Blocked) => "Dieser PC ist am Handy pausiert (Gekoppelte PCs · Darf das Mikrofon einschalten).".into(),
+                Some(LinkStatus::Taken) => "Ein anderer PC nutzt gerade das Handy-Mikrofon · geht hier weiter, sobald er fertig ist.".into(),
                 Some(LinkStatus::PhoneOff) => "Am Handy ist Always-On aus. Dort einschalten.".into(),
                 Some(LinkStatus::Paused) => "Am Handy gestoppt · startet wieder, wenn ein Programm das Mikrofon neu öffnet.".into(),
                 Some(LinkStatus::Ready) if self.held => "Getrennt · startet wieder, wenn ein Programm das Mikrofon neu öffnet.".into(),
@@ -744,6 +765,11 @@ mod app {
             self.settings.save();
             self.ui.set_status(if manual { "Verbinde …" } else { "Always-On · starte das Handy-Mikrofon …" }.into());
             self.manual = manual;
+            match &self.link {
+                // By hand: also while another PC has the microphone.
+                Some(l) if manual => l.renew_demand(),
+                _ => {}
+            }
             self.set_busy(true);
             std::thread::spawn(move || {
                 let result = Receiver::start(config, audio::output_factory(device));
@@ -773,6 +799,7 @@ mod app {
                 }
                 Err(e) => {
                     let manual = std::mem::take(&mut self.manual);
+                    self.report_demand();
                     self.start_failed(manual, e.to_string());
                 }
             }
@@ -797,8 +824,10 @@ mod app {
                 let _ = done.join();
                 post(|a| {
                     a.manual = false;
+                    a.report_demand();
                     a.set_busy(false);
-                    a.ui.set_status("Getrennt".into());
+                    let unpaired = std::mem::take(&mut a.unpaired);
+                    a.ui.set_status(if unpaired { UNPAIRED_TEXT } else { "Getrennt" }.into());
                     a.ui.set_stats("Keine Übertragung".into());
                     a.ui.set_details("".into());
                     a.ui.set_meter(0.0);
@@ -850,7 +879,12 @@ mod app {
                 return;
             };
             let s = r.snapshot();
-            self.ui.set_status(r.status().into());
+            // The phone says why it does not start.
+            let refused = matches!(
+                self.link_status(),
+                Some(LinkStatus::Asking | LinkStatus::Denied | LinkStatus::Taken | LinkStatus::Blocked | LinkStatus::Paused)
+            );
+            self.ui.set_status(if refused && !r.connected() { self.always_on_text() } else { r.status() }.into());
             self.ui.set_stats(format!("Puffer {} ms · Ziel {} ms", s.stats.buffered_ms, s.target_ms).into());
             self.ui.set_details(
                 format!(

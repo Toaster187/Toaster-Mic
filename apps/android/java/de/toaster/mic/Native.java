@@ -15,7 +15,8 @@ final class Native {
     static native void setLive(boolean live);
     /** Always-On: stop the running capture until the PC no longer needs it. */
     static native void pause();
-    static native void unpair();
+    /** A decision of the user about one paired PC: pc_allow, pc_deny, pc_block, pc_unblock, pc_remove. */
+    static native void pc(String command, int id);
     static native void networkChanged();
     static native boolean isRunning();
     /** Called by the engine from its control thread. */

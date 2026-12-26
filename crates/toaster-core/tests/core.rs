@@ -137,10 +137,13 @@ fn wake_carries_offer_and_counter() {
 fn pair_payload_is_masked_and_recoverable() {
     let k = SessionKey::new(&key());
     let secret = [0x5Au8; 32];
-    let masked = wire::pair_payload(&k, 42, 3, &secret);
-    assert_ne!(masked, secret);
-    assert_eq!(wire::pair_payload(&k, 42, 3, &masked), secret);
-    assert_ne!(wire::pair_payload(&k, 42, 4, &secret), masked);
+    let open = |d: &[u8]| k.control().open(d).map(|(h, p)| (p.to_vec(), wire::open_pair(&k, &h, p).unwrap())).unwrap();
+    let (masked, content) = open(&wire::seal_pair(&k, 42, 3, &secret, "Büro"));
+    assert_ne!(masked[..32], secret);
+    assert_ne!(&masked[32..], "Büro".as_bytes());
+    assert_eq!(content, (secret, "Büro".to_string()));
+    assert_ne!(open(&wire::seal_pair(&k, 42, 4, &secret, "Büro")).0, masked);
+    assert_eq!(open(&wire::seal_pair(&k, 42, 5, &secret, "")).1, (secret, String::new()));
 }
 
 #[test]

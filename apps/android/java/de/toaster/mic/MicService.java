@@ -25,7 +25,8 @@ import android.os.PowerManager;
 public class MicService extends Service {
     public static final String START = "de.toaster.mic.START", STANDBY = "de.toaster.mic.STANDBY",
         STOP = "de.toaster.mic.STOP", MUTE = "de.toaster.mic.MUTE", SET = "de.toaster.mic.SET";
-    static final int EVENT_CAPTURING = 1, EVENT_IDLE = 2, EVENT_STOPPED = 3;
+    static final int EVENT_CAPTURING = 1, EVENT_IDLE = 2, EVENT_STOPPED = 3, EVENT_PAIR_REQUEST = 4;
+    private static final int REQUEST_NOTIFICATION = 8127;
     private static final int NOTIFICATION = 8125;
     private static volatile MicService instance;
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -96,7 +97,7 @@ public class MicService extends Service {
                 else if ("gain".equals(key)) Native.setGain(value);
                 else if ("left".equals(key)) Native.setLeft(value);
                 else if ("pause".equals(key)) Native.pause();
-                else if ("unpair".equals(key)) Native.unpair();
+                else if (key != null && key.startsWith("pc_")) Native.pc(key, value);
                 else if ("live".equals(key)) { live = value != 0; Native.setLive(live); if (capturing) LiveMode.set(this, live); }
                 return START_NOT_STICKY;
             }
@@ -130,6 +131,18 @@ public class MicService extends Service {
         return true;
     }
 
+    /** Another PC wants to pair: the answer is given in the app. */
+    private void notifyPairRequest() {
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        nm.createNotificationChannel(new NotificationChannel("ready", "Bereitschaft", NotificationManager.IMPORTANCE_DEFAULT));
+        PendingIntent open = PendingIntent.getActivity(this, 0, new Intent(this, ToasterActivity.class), PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+        nm.notify(REQUEST_NOTIFICATION, new Notification.Builder(this, "ready")
+            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .setContentTitle("Neuer PC möchte sich koppeln")
+            .setContentText("Tippen, um ihn zuzulassen oder abzulehnen.")
+            .setContentIntent(open).setAutoCancel(true).build());
+    }
+
     private void onEngineEvent(int event, int profile) {
         switch (event) {
             case EVENT_CAPTURING:
@@ -142,6 +155,10 @@ public class MicService extends Service {
                 releaseLocks();
                 LiveMode.set(this, false);
                 break;
+            case EVENT_PAIR_REQUEST:
+                if (profile != 0) notifyPairRequest();
+                else getSystemService(NotificationManager.class).cancel(REQUEST_NOTIFICATION);
+                return;
             default:
                 capturing = false;
                 running = false;
@@ -222,6 +239,7 @@ public class MicService extends Service {
             try { getSystemService(ConnectivityManager.class).unregisterNetworkCallback(network); } catch (RuntimeException ignored) { }
             network = null;
         }
+        getSystemService(NotificationManager.class).cancel(REQUEST_NOTIFICATION);
         stopForeground(STOP_FOREGROUND_REMOVE);
         stopSelf();
     }

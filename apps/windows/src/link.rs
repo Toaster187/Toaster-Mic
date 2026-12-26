@@ -31,12 +31,18 @@ const SEARCH_INTERVAL_MS: u64 = 5_000;
 pub enum LinkStatus {
     /// No answer from the phone.
     Unreachable,
-    /// The phone is paired with another PC (or an older pairing).
-    OtherPc,
+    /// The phone knows other PCs and asks its user about this one.
+    Asking,
+    /// The user declined on the phone.
+    Denied,
     /// The phone answers, but Always-On is switched off there.
     PhoneOff,
     /// Stopped on the phone until the current demand ends.
     Paused,
+    /// The user does not let this PC start the microphone.
+    Blocked,
+    /// Another PC took the microphone over.
+    Taken,
     /// Both sides have Always-On: the microphone can start at any time.
     Ready,
 }
@@ -62,11 +68,15 @@ pub struct LinkConfig {
     pub announce_counter: u64,
     /// The phone confirmed the pairing before.
     pub paired: bool,
+    /// Shown in the phone's list of PCs.
+    pub name: String,
 }
 
 struct Shared {
     stop: AtomicBool,
     demand: AtomicBool,
+    /// The demand counts as new although it did not end in between.
+    renew: AtomicBool,
     /// Something changed: talk to the phone right away.
     kick: AtomicBool,
     phone: Mutex<SocketAddrV4>,
@@ -88,6 +98,7 @@ impl Link {
         let shared = Arc::new(Shared {
             stop: AtomicBool::new(false),
             demand: AtomicBool::new(false),
+            renew: AtomicBool::new(false),
             kick: AtomicBool::new(false),
             phone: Mutex::new(config.phone),
             status: Mutex::new(LinkStatus::Unreachable),
@@ -118,6 +129,13 @@ impl Link {
         if self.shared.demand.swap(demand, Ordering::AcqRel) != demand {
             self.kick();
         }
+    }
+
+    /// The user wants the microphone here now, also if another PC has it.
+    pub fn renew_demand(&self) {
+        self.shared.renew.store(true, Ordering::Release);
+        self.shared.demand.store(true, Ordering::Release);
+        self.kick();
     }
 
     /// The user entered another address.
@@ -167,9 +185,12 @@ pub fn send_unpair(phone: SocketAddrV4, secret: &[u8; 32]) {
     let mut counter = 0;
     for _ in 0..3 {
         counter = wire::next_counter(counter);
-        let _ = socket.send_to(&wire::seal_link(&key, LINK, session, counter, LinkState { flags: link::UNPAIR, port: 0 }), phone);
+        let _ = socket.send_to(&wire::seal_link(&key, LINK, session, counter, LinkState { flags: link::UNPAIR, ..Default::default() }), phone);
     }
 }
+
+/// After "Ablehnen" on the phone the PC asks only this often.
+const DENIED_RETRY_MS: u64 = 30_000;
 
 /// Pause until the next message to a phone that answered. A phone without
 /// Always-On is asked more often: its report about switching it on may get lost.
@@ -192,6 +213,9 @@ struct Worker {
     pair_key: Option<SessionKey>,
     session: u64,
     paired: bool,
+    name: String,
+    /// The phone understands names in LINK (since 0.6).
+    names: bool,
     announce_counter: u64,
     /// Counter of the last LINK sent and of the first one with the current state.
     sent: u64,
@@ -218,6 +242,8 @@ impl Worker {
             pair_key: None,
             session: toaster_core::random_u64(),
             paired: config.paired,
+            name: config.name,
+            names: false,
             announce_counter: config.announce_counter,
             sent: 0,
             fresh_from: 0,
@@ -245,7 +271,8 @@ impl Worker {
 
     fn link_datagram(&mut self, flags: u8) -> Vec<u8> {
         self.sent = wire::next_counter(self.sent);
-        wire::seal_link(&self.key, LINK, self.session, self.sent, LinkState { flags, port: 0 })
+        let name = if self.names { self.name.as_str() } else { "" };
+        wire::seal_link_named(&self.key, LINK, self.session, self.sent, LinkState { flags, ..Default::default() }, name)
     }
 
     fn run(mut self) {
@@ -265,6 +292,11 @@ impl Worker {
                     self.next_search = now + SEARCH_INTERVAL_MS;
                     self.set_status(LinkStatus::Unreachable);
                 }
+            }
+            if self.shared.renew.swap(false, Ordering::AcqRel) && self.paired {
+                let ended = self.link_datagram(link::ALWAYS_ON);
+                let _ = self.socket.send_to(&ended, self.phone());
+                self.fresh_from = self.sent + 1;
             }
             if now >= self.next_send {
                 self.send(now);
@@ -333,8 +365,9 @@ impl Worker {
             if !self.alive && from.ip() == self.phone().ip() && keyx::offer_session(data) == self.session {
                 if let Some(k) = self.exchange.derive(data) {
                     let k = SessionKey::new(&k);
-                    let masked = wire::pair_payload(&k, self.session, 1, &self.secret);
-                    let _ = self.socket.send_to(&k.control().seal(PAIR, self.session, 1, &masked), from);
+                    // Versions before 0.6 only understand the one without a name.
+                    let _ = self.socket.send_to(&wire::seal_pair(&k, self.session, 1, &self.secret, &self.name), from);
+                    let _ = self.socket.send_to(&wire::seal_pair(&k, self.session, 2, &self.secret, ""), from);
                     self.pair_key = Some(k);
                 }
             }
@@ -348,12 +381,17 @@ impl Worker {
             self.tries = 0;
             match result {
                 None | Some(pair_result::OK) => {
-                    self.paired = true;
                     self.next_send = now;
-                    (self.on_event)(LinkEvent::Paired);
+                    if !std::mem::replace(&mut self.paired, true) {
+                        (self.on_event)(LinkEvent::Paired);
+                    }
                 }
                 Some(pair_result::ALWAYS_ON_OFF) => self.set_status(LinkStatus::PhoneOff),
-                Some(_) => self.set_status(LinkStatus::OtherPc),
+                Some(pair_result::DENIED) => {
+                    self.next_send = now + DENIED_RETRY_MS;
+                    self.set_status(LinkStatus::Denied);
+                }
+                Some(_) => self.set_status(LinkStatus::Asking),
             }
             return false;
         }
@@ -388,6 +426,10 @@ impl Worker {
             self.next_send = if state.flags & link::ALWAYS_ON != 0 { now } else { now + interval(state) };
         }
         self.alive = true;
+        if state.names && !self.names {
+            self.names = true; // introduce ourselves by name
+            self.next_send = now;
+        }
         let port = if state.port >= 1024 { state.port } else { self.phone().port() };
         // NATs (emulator) answer from a translated port: keep ours then.
         let addr = SocketAddrV4::new(*from.ip(), port);
@@ -397,8 +439,12 @@ impl Worker {
         }
         self.set_status(if state.flags & link::ALWAYS_ON == 0 {
             LinkStatus::PhoneOff
+        } else if state.flags & link::BLOCKED != 0 {
+            LinkStatus::Blocked
         } else if state.flags & link::PAUSED != 0 {
             LinkStatus::Paused
+        } else if state.flags & link::TAKEN != 0 {
+            LinkStatus::Taken
         } else {
             LinkStatus::Ready
         });

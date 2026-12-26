@@ -16,7 +16,7 @@ try {
     New-Item -ItemType Directory -Force $artifacts | Out-Null
     $baseVersion = ((Select-String -Path 'Cargo.toml' -Pattern '^version = "([^"]+)"').Matches[0].Groups[1].Value)
     $fullVersion = if ($BuildNumber -gt 0) { "$baseVersion.$BuildNumber" } else { $baseVersion }
-    $versionCode = if ($BuildNumber -gt 0) { 1000 + $BuildNumber } else { 6 }
+    $versionCode = if ($BuildNumber -gt 0) { 1000 + $BuildNumber } else { 7 }
     Write-Host "Version $fullVersion (Android versionCode $versionCode)"
 
     if ($Target -in @('All', 'Windows')) {

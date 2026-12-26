@@ -11,12 +11,13 @@ mod jni_api {
     use std::sync::atomic::Ordering;
     use std::sync::{Arc, Mutex, OnceLock};
 
-    use jni::objects::{GlobalRef, JClass, JObject, JValue};
+    use jni::objects::{GlobalRef, JClass, JObject, JString, JValue};
     use jni::sys::{jboolean, jint, JNI_TRUE};
     use jni::{JNIEnv, JavaVM};
     use toaster_android_audio::device;
     use toaster_android_audio::status::{Status, StatusCode, StatusWriter};
     use toaster_android_audio::PhoneSettings;
+    use toaster_core::phone::PcCommand;
 
     use crate::engine::{self, Engine, Setup};
 
@@ -112,9 +113,19 @@ mod jni_api {
     }
 
     #[no_mangle]
-    pub extern "system" fn Java_de_toaster_mic_Native_unpair(_env: JNIEnv, _class: JClass) {
+    pub extern "system" fn Java_de_toaster_mic_Native_pc(mut env: JNIEnv, _class: JClass, command: JString, id: jint) {
+        let Ok(command) = env.get_string(&command) else { return };
+        let id = id as u32;
+        let command = match command.to_str() {
+            Ok("pc_allow") => PcCommand::Allow(id),
+            Ok("pc_deny") => PcCommand::Deny(id),
+            Ok("pc_block") => PcCommand::Block(id, true),
+            Ok("pc_unblock") => PcCommand::Block(id, false),
+            Ok("pc_remove") => PcCommand::Remove(id),
+            _ => return,
+        };
         with_shared(|s| {
-            s.unpair.store(true, Ordering::Release);
+            s.commands.lock().unwrap().push(command);
             s.wake();
         });
     }

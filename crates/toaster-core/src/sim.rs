@@ -9,8 +9,8 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use crate::lease::now_ms;
-use crate::phone::{Event, Pairing, Peer, PhoneControl};
-use crate::wire::{self, flags, link, LinkState, Profile};
+use crate::phone::{Event, PairRequest, Pairing, PcCommand, Peer, PhoneControl};
+use crate::wire::{self, flags, Profile};
 
 #[derive(Clone)]
 pub struct SimConfig {
@@ -20,7 +20,7 @@ pub struct SimConfig {
     pub channels: u8,
     pub studio: bool,
     pub profile: Profile,
-    pub pairing: Option<Pairing>,
+    pub pairings: Vec<Pairing>,
     /// Start in standby: only paired WAKE starts audio.
     pub standby: bool,
     /// Always-On switch: pairing and WAKE allowed, back to standby after the
@@ -43,7 +43,7 @@ impl Default for SimConfig {
             channels: 1,
             studio: false,
             profile: Profile::LowLatency,
-            pairing: None,
+            pairings: Vec::new(),
             standby: false,
             always_on: false,
             announce_port: wire::ANNOUNCE_PORT,
@@ -63,17 +63,20 @@ pub struct SimState {
     pub packets: AtomicU64,
     pub active: AtomicBool,
     pub standby: AtomicBool,
-    pub pairing: Mutex<Option<Pairing>>,
+    pub pairings: Mutex<Vec<Pairing>>,
+    /// Another PC that waits for the decision of the user.
+    pub request: Mutex<Option<PairRequest>>,
+    /// Decisions of the user about single PCs, like in the app.
+    pub commands: Mutex<Vec<PcCommand>>,
+    /// The PC that currently gets the audio ([`Pairing::id`], 0: none or unpaired).
+    pub active_pc: AtomicU32,
     /// The Always-On switch of the app.
     pub always_on: AtomicBool,
     /// Set to stop the microphone like the button in the app.
     pub stop_pressed: AtomicBool,
-    /// Set to remove the pairing like the button in the app.
-    pub unpair_pressed: AtomicBool,
     pub paused: AtomicBool,
-    /// Last state flags of the paired PC.
+    /// Last state flags of the first paired PC.
     pub pc_flags: AtomicU32,
-    pub pair_requests: AtomicU32,
     pub woken_at_ms: AtomicU64,
     pub first_packet_after_wake_ms: AtomicU64,
 }
@@ -190,7 +193,7 @@ impl SimPhone {
         socket.set_read_timeout(Some(Duration::from_millis(1)))?;
         let addr = socket.local_addr()?;
         let state = Arc::new(SimState::default());
-        *state.pairing.lock().unwrap() = config.pairing.clone();
+        *state.pairings.lock().unwrap() = config.pairings.clone();
         state.standby.store(config.standby, Ordering::Release);
         state.always_on.store(config.always_on, Ordering::Release);
         let stop = Arc::new(AtomicBool::new(false));
@@ -206,21 +209,10 @@ fn run(socket: UdpSocket, config: SimConfig, state: Arc<SimState>, stop: Arc<Ato
     let channels = config.channels.clamp(1, wire::MAX_CHANNELS);
     let frames = wire::frames_for(channels) as usize;
     let packet_ms = frames as f64 * 1000.0 / wire::RATE as f64;
-    let mut control = PhoneControl::new(config.pairing.clone());
+    let mut control = PhoneControl::new(config.pairings.clone());
     control.standby = config.standby;
     control.port = socket.local_addr().map_or(config.port, |a| a.port());
-    let announce_session = crate::random_u64();
-    let mut announce_counter = 0u64;
-    let mut announce = |control: &PhoneControl, state: LinkState| {
-        announce_counter = wire::next_counter(announce_counter);
-        let pc = control.pairing.as_ref().and_then(|p| p.pc);
-        if let (Some(pc), Some(d)) = (pc, control.announce(announce_session, announce_counter, state)) {
-            let _ = socket.send_to(&d, SocketAddr::new(pc, config.announce_port));
-            if let Some(l) = control.link {
-                let _ = socket.send_to(&d, l.from);
-            }
-        }
-    };
+    control.announce_port = config.announce_port;
     // The first pass announces a phone that starts with Always-On.
     control.always_on = false;
     let mut mics = MicArray::new(channels as usize, config.tone_hz, config.level, config.noise);
@@ -238,12 +230,11 @@ fn run(socket: UdpSocket, config: SimConfig, state: Arc<SimState>, stop: Arc<Ato
         let always_on = state.always_on.load(Ordering::Acquire);
         if always_on != control.always_on {
             control.always_on = always_on;
-            announce(&control, control.link_state());
+            control.announce(&mut events);
         }
-        if state.unpair_pressed.swap(false, Ordering::AcqRel) {
-            announce(&control, LinkState { flags: link::UNPAIR, port: control.port });
-            control.set_pairing(None);
-            *state.pairing.lock().unwrap() = None;
+        let commands = std::mem::take(&mut *state.commands.lock().unwrap());
+        for command in commands {
+            control.command(command, &mut events);
         }
         if state.stop_pressed.swap(false, Ordering::AcqRel) {
             control.drop_peer();
@@ -251,53 +242,49 @@ fn run(socket: UdpSocket, config: SimConfig, state: Arc<SimState>, stop: Arc<Ato
             control.standby = true;
             was_active = false;
             state.standby.store(true, Ordering::Release);
-            announce(&control, control.link_state());
+            control.announce(&mut events);
         }
-        state.paused.store(control.paused, Ordering::Release);
         if let Ok((n, from)) = socket.recv_from(&mut rx) {
-            if control.standby && !always_on {
-                continue; // the app does not run any more
-            }
-            events.clear();
-            control.on_datagram(&rx[..n], from, now_ms(), &mut events);
-            for e in events.drain(..) {
-                match e {
-                    Event::Send(d, to) => {
-                        let _ = socket.send_to(&d, to);
-                    }
-                    Event::Active(_) => {
-                        state.hellos.fetch_add(1, Ordering::Relaxed);
-                    }
-                    Event::Stopped => {
-                        state.stopped.fetch_add(1, Ordering::Relaxed);
-                    }
-                    Event::Woken(_) => {
-                        state.woken.fetch_add(1, Ordering::Relaxed);
-                        state.woken_at_ms.store(now_ms(), Ordering::Release);
-                        state.first_packet_after_wake_ms.store(0, Ordering::Release);
-                        fast_until = now_ms() + config.fast_start_ms;
-                    }
-                    Event::PairingChanged(p) => {
-                        *state.pairing.lock().unwrap() = Some(p);
-                    }
-                    Event::Unpaired => *state.pairing.lock().unwrap() = None,
-                    Event::Link => {
-                        let flags = control.link.map_or(0, |l| l.flags);
-                        state.pc_flags.store(flags as u32, Ordering::Release);
-                    }
-                    Event::PairRequest => {
-                        state.pair_requests.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
+            // Without standby and Always-On the app does not run any more.
+            if !control.standby || always_on {
+                control.on_datagram(&rx[..n], from, now_ms(), &mut events);
             }
         }
+        control.poll(now_ms(), &mut events);
+        for e in events.drain(..) {
+            match e {
+                Event::Send(d, to) => {
+                    let _ = socket.send_to(&d, to);
+                }
+                Event::Active(p) => {
+                    state.hellos.fetch_add(1, Ordering::Relaxed);
+                    state.active_pc.store(p.pairing.unwrap_or(0), Ordering::Release);
+                }
+                Event::Stopped => {
+                    state.stopped.fetch_add(1, Ordering::Relaxed);
+                }
+                Event::Woken(_) => {
+                    state.woken.fetch_add(1, Ordering::Relaxed);
+                    state.woken_at_ms.store(now_ms(), Ordering::Release);
+                    state.first_packet_after_wake_ms.store(0, Ordering::Release);
+                    fast_until = now_ms() + config.fast_start_ms;
+                }
+                Event::Save => *state.pairings.lock().unwrap() = control.pairings(),
+            }
+        }
+        state.paused.store(control.pcs.iter().any(|p| p.paused), Ordering::Release);
+        let pc_flags = control.pcs.first().and_then(|p| p.link).map_or(0, |l| l.flags);
+        state.pc_flags.store(pc_flags as u32, Ordering::Release);
+        *state.request.lock().unwrap() = control.request.clone();
         let now = now_ms();
         let active: Option<Arc<Peer>> = control.active(now).cloned();
         state.active.store(active.is_some(), Ordering::Relaxed);
         if active.is_none() {
+            state.active_pc.store(0, Ordering::Release);
             if was_active && always_on {
                 control.drop_peer();
                 control.standby = true;
+                control.announce(&mut events);
                 state.standby.store(true, Ordering::Release);
             }
             was_active = false;

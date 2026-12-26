@@ -2,7 +2,7 @@
 
 ## Bereits geprüft
 
-- **Automatisch** (`scripts/test.ps1`, 37 Prüfungen):
+- **Automatisch** (`scripts/test.ps1`):
   - Protokoll v3: jedes manipulierte Byte, Kürzungen, 10.000 Zufallsdatagramme, MTU-Grenze für 1–4 Kanäle.
   - Handshake, Kopplung, WAKE inkl. Fälschung und Wiedereinspielen.
   - Alle Jitter-Puffer-Fälle aus 0.4.
@@ -33,6 +33,9 @@
 | Übergang | wie oben, Studio-Modus, über 10 s hinaus aufnehmen | `max_gap_ms` ≤ 500, erwartet < 50 |
 | Doze | `adb shell dumpsys deviceidle force-idle`, dann Programm öffnet Mikrofon | Handy wacht auf |
 | Kopplung | Always-On auf beiden Geräten einschalten, kein Programm nimmt auf | Beide Apps melden „bereit“ bzw. „mit dem PC verbunden“, Mikrofonanzeige bleibt aus |
+| Zweiter PC | Am zweiten PC Handy-IP eintragen und Always-On einschalten | Handy fragt nach; nach „Zulassen“ melden sich beide PCs bereit und stehen unter „Gekoppelte PCs“ |
+| Zwei PCs gleichzeitig | Auf PC 1 nimmt ein Programm auf, dann auf PC 2 | PC 2 übernimmt, PC 1 zeigt es an; nach dem Schließen auf PC 2 geht es auf PC 1 weiter |
+| PC pausieren | „Darf das Mikrofon einschalten“ für PC 1 aus | Laufende Aufnahme endet, PC 1 zeigt „pausiert“, PC 2 funktioniert weiter |
 | Stoppen | Discord nimmt auf, am Handy „Stoppen“ | Bleibt aus, bis Discord das Mikrofon neu öffnet |
 | Neustart Handy | Always-On an, Handy neu starten | Benachrichtigung „Toaster Mic bereitstellen“, ein Tipp genügt |
 | Live | Testbenachrichtigung `adb shell cmd notification post -S bigtext test "Test"` während Übertragung | kein Ton, keine Vibration; Anruf/Wecker hörbar |

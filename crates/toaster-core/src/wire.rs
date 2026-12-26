@@ -23,7 +23,8 @@ pub const MAX_CONTROL_PAYLOAD: usize = 128;
 pub const HELLO: u8 = 1;
 pub const AUDIO: u8 = 2;
 pub const STOP: u8 = 3;
-/// PC -> phone over an established session: masked 32-byte pairing secret.
+/// PC -> phone over an established session: masked 32-byte pairing secret,
+/// optionally followed by the name of the PC.
 pub const PAIR: u8 = 4;
 /// PC -> idle phone: embedded key-exchange offer, authenticated with the pairing secret.
 pub const WAKE: u8 = 5;
@@ -45,15 +46,36 @@ pub mod link {
     pub const CAPTURING: u8 = 8;
     /// The sender removed the pairing.
     pub const UNPAIR: u8 = 16;
+    /// Phone: another PC took the microphone over while this one needed it.
+    pub const TAKEN: u8 = 32;
+    /// Phone: the user does not let this PC start the microphone.
+    pub const BLOCKED: u8 = 64;
 }
 
 /// Payload byte of the phone's PAIR answer.
 pub mod pair_result {
     pub const OK: u8 = 0;
-    /// The phone is already paired with another PC (or an older pairing).
-    pub const OTHER_PC: u8 = 1;
+    /// The phone knows other PCs: the user has to allow this one there.
+    pub const ASK: u8 = 1;
     /// Always-On is switched off on the phone.
     pub const ALWAYS_ON_OFF: u8 = 2;
+    /// The user declined on the phone.
+    pub const DENIED: u8 = 3;
+}
+
+/// Longest PC name on the wire in bytes of UTF-8.
+pub const MAX_NAME: usize = 48;
+
+/// A PC name that is safe to send, store and show.
+pub fn clean_name(name: &str) -> String {
+    let mut out = String::new();
+    for c in name.trim().chars().filter(|c| !c.is_control()) {
+        if out.len() + c.len_utf8() > MAX_NAME {
+            break;
+        }
+        out.push(c);
+    }
+    out.trim_end().to_string()
 }
 
 /// Default UDP port of the phone.
@@ -325,14 +347,32 @@ impl SessionKey {
     }
 }
 
-/// PAIR payload: the pairing secret XOR a mask only the session peers can compute.
-pub fn pair_payload(session_key: &SessionKey, session: u64, counter: u64, secret: &[u8; 32]) -> [u8; 32] {
-    let mask = session_key.control().mask(b"TMIC-PAIR", session, counter);
-    let mut out = [0u8; 32];
-    for i in 0..32 {
-        out[i] = secret[i] ^ mask[i];
+/// XOR with an HMAC-SHA256 key stream bound to label, session and counter.
+fn xor_mask(key: &ControlKey, label: &[u8], session: u64, counter: u64, data: &mut [u8]) {
+    for (i, chunk) in data.chunks_mut(32).enumerate() {
+        let mask = if i == 0 { key.mask(label, session, counter) } else { key.mask(&[label, &[i as u8]].concat(), session, counter) };
+        for (b, m) in chunk.iter_mut().zip(mask) {
+            *b ^= m;
+        }
     }
-    out
+}
+
+/// PAIR datagram: hands secret and name of the PC to the session peer.
+pub fn seal_pair(key: &SessionKey, session: u64, counter: u64, secret: &[u8; 32], name: &str) -> Vec<u8> {
+    let mut payload = secret.to_vec();
+    payload.extend_from_slice(clean_name(name).as_bytes());
+    xor_mask(key.control(), b"TMIC-PAIR", session, counter, &mut payload);
+    key.control().seal(PAIR, session, counter, &payload)
+}
+
+/// Secret and name from the payload of an authentic PAIR datagram.
+pub fn open_pair(key: &SessionKey, h: &Header, payload: &[u8]) -> Option<([u8; 32], String)> {
+    if h.kind != PAIR || payload.len() < 32 || payload.len() > 32 + MAX_NAME {
+        return None;
+    }
+    let mut p = payload.to_vec();
+    xor_mask(key.control(), b"TMIC-PAIR", h.session, h.counter, &mut p);
+    Some((p[..32].try_into().unwrap(), clean_name(&String::from_utf8_lossy(&p[32..]))))
 }
 
 /// Decrypted content of LINK and ANNOUNCE.
@@ -342,6 +382,8 @@ pub struct LinkState {
     pub flags: u8,
     /// Phone: its UDP port. PC: 0.
     pub port: u16,
+    /// Phone: understands a name after the state (since 0.6).
+    pub names: bool,
 }
 
 const LINK_PAYLOAD: usize = 4;
@@ -349,30 +391,41 @@ const LINK_PAYLOAD: usize = 4;
 /// Light encryption of the state messages: XOR with an HMAC-SHA256 mask that
 /// is unique per kind (= direction), session and counter; the datagram as a
 /// whole is authenticated like every control datagram.
-fn link_mask(key: &ControlKey, kind: u8, session: u64, counter: u64) -> [u8; 32] {
-    key.mask(if kind == LINK { b"TMIC-LINK" } else { b"TMIC-ANNC" }, session, counter)
+fn link_label(kind: u8) -> &'static [u8] {
+    if kind == LINK {
+        b"TMIC-LINK"
+    } else {
+        b"TMIC-ANNC"
+    }
 }
 
 /// `kind` is LINK (from the PC) or ANNOUNCE (from the phone).
 pub fn seal_link(key: &ControlKey, kind: u8, session: u64, counter: u64, state: LinkState) -> Vec<u8> {
+    seal_link_named(key, kind, session, counter, state, "")
+}
+
+/// LINK with the name of the PC; only for phones that report `names`.
+pub fn seal_link_named(key: &ControlKey, kind: u8, session: u64, counter: u64, state: LinkState, name: &str) -> Vec<u8> {
     let port = state.port.to_le_bytes();
-    let mut payload = [state.flags, 0, port[0], port[1]];
-    for (b, m) in payload.iter_mut().zip(link_mask(key, kind, session, counter)) {
-        *b ^= m;
-    }
+    let mut payload = vec![state.flags, state.names as u8, port[0], port[1]];
+    payload.extend_from_slice(clean_name(name).as_bytes());
+    xor_mask(key, link_label(kind), session, counter, &mut payload);
     key.seal(kind, session, counter, &payload)
 }
 
 pub fn open_link(key: &ControlKey, kind: u8, data: &[u8]) -> Option<(Header, LinkState)> {
+    open_link_named(key, kind, data).map(|(h, state, _)| (h, state))
+}
+
+pub fn open_link_named(key: &ControlKey, kind: u8, data: &[u8]) -> Option<(Header, LinkState, String)> {
     let (h, payload) = key.open(data)?;
-    if h.kind != kind || payload.len() != LINK_PAYLOAD {
+    if h.kind != kind || payload.len() < LINK_PAYLOAD || payload.len() > LINK_PAYLOAD + MAX_NAME {
         return None;
     }
-    let mut p = [0u8; LINK_PAYLOAD];
-    for ((b, c), m) in p.iter_mut().zip(payload).zip(link_mask(key, kind, h.session, h.counter)) {
-        *b = c ^ m;
-    }
-    Some((h, LinkState { flags: p[0], port: u16::from_le_bytes([p[2], p[3]]) }))
+    let mut p = payload.to_vec();
+    xor_mask(key, link_label(kind), h.session, h.counter, &mut p);
+    let state = LinkState { flags: p[0], port: u16::from_le_bytes([p[2], p[3]]), names: p[1] & 1 != 0 };
+    Some((h, state, clean_name(&String::from_utf8_lossy(&p[LINK_PAYLOAD..]))))
 }
 
 /// Next value of a counter that must also grow across restarts: never below

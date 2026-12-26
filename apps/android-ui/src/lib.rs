@@ -29,12 +29,12 @@ mod ui {
     use slint::{ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel};
     use toaster_android_audio::capture::{self, CaptureConfig};
     use toaster_android_audio::device::{self, BuildInfo, InputDevice};
-    use toaster_android_audio::settings::Calibration;
+    use toaster_android_audio::settings::{Calibration, PcsFile};
     use toaster_android_audio::status::{flag, EngineLock, Status, StatusCode};
     use toaster_android_audio::{Mode, PairingFile, PhoneSettings};
     use toaster_core::calibration::{identify, LevelMeter};
-    use toaster_core::phone::LINK_VALID_MS;
-    use toaster_core::wire::link;
+    use toaster_core::phone::{Pairing, PcCommand, LINK_VALID_MS};
+    use toaster_core::wire::{clean_name, link};
 
     use crate::java::{self, Java};
 
@@ -70,6 +70,10 @@ mod ui {
         last_heal: Option<std::time::Instant>,
         /// Always-On was switched on before the microphone permission existed.
         pending_standby: bool,
+        /// The paired PCs and what the engine knows about them.
+        pairings: Vec<Pairing>,
+        live: PcsFile,
+        pc_rows: Rc<VecModel<PcItem>>,
     }
 
     thread_local! {
@@ -122,6 +126,9 @@ mod ui {
             requested_running: false,
             last_heal: None,
             pending_standby: false,
+            pairings: Vec::new(),
+            live: PcsFile::default(),
+            pc_rows: Rc::new(VecModel::default()),
         }));
         STATE.with(|s| *s.borrow_mut() = Some(state));
         with(|s| s.init_ui());
@@ -144,8 +151,17 @@ mod ui {
         ui.on_set_always_on(|v| {
             with(|s| s.set_always_on(v));
         });
-        ui.on_unpair(|| {
-            with(|s| s.unpair());
+        ui.on_pc_answer(|id, allow| {
+            with(|s| s.pc_command(if allow { PcCommand::Allow(id as u32) } else { PcCommand::Deny(id as u32) }));
+        });
+        ui.on_pc_block(|id, blocked| {
+            with(|s| s.pc_command(PcCommand::Block(id as u32, blocked)));
+        });
+        ui.on_pc_remove(|id| {
+            with(|s| s.pc_command(PcCommand::Remove(id as u32)));
+        });
+        ui.on_pc_rename(|id, name| {
+            with(|s| s.pc_rename(id as u32, name.as_str()));
         });
         ui.on_open_settings(|| {
             with(|s| s.ui.set_page(1));
@@ -215,6 +231,7 @@ mod ui {
                 vec!["Mikrofon 1 (unten)".into(), "Mikrofon 2 (oben)".into()]
             };
             self.ui.set_channel_names(ModelRc::new(VecModel::from(names)));
+            self.ui.set_pcs(ModelRc::from(self.pc_rows.clone()));
             self.refresh();
             // After a phone restart, an app update or "Beenden" Always-On needs
             // one start from the foreground: opening the app is enough.
@@ -292,12 +309,15 @@ mod ui {
                 self.ui.set_status(text.into());
             }
             self.ui.set_status_error(st.code == StatusCode::Error);
-            let peer = std::net::Ipv4Addr::from(st.peer);
+            let peer = match self.pairings.iter().find(|p| p.id() == self.live.active) {
+                Some(p) => self.pc_name(p),
+                None => format!("PC {}", std::net::Ipv4Addr::from(st.peer)),
+            };
             let detail = match st.code {
                 StatusCode::Streaming if st.link_age_ms >= 1500 => {
-                    format!("PC {peer} · antwortet verzögert (letztes Signal vor {:.1} s)", st.link_age_ms as f32 / 1000.0).replace('.', ",")
+                    format!("{peer} · antwortet verzögert (letztes Signal vor {:.1} s)", st.link_age_ms as f32 / 1000.0).replace('.', ",")
                 }
-                StatusCode::Streaming => format!("PC {peer} · Verbindung aktiv"),
+                StatusCode::Streaming => format!("{peer} · Verbindung aktiv"),
                 StatusCode::Ready => "Noch kein PC verbunden. Am PC die Handy-IP eintragen und verbinden.".into(),
                 _ => String::new(),
             };
@@ -319,6 +339,9 @@ mod ui {
                 self.ui.set_ip(if ips.is_empty() { "Keine lokale IPv4 · WLAN verbinden".into() } else { ips.join("\n").into() });
                 self.ui.set_dnd_granted(self.java.dnd_access());
             }
+            if self.tick % 4 == 0 {
+                self.refresh_pcs();
+            }
             self.tick = self.tick.wrapping_add(1);
             let hint = if self.settings.live && !self.java.dnd_access() {
                 "Für Live in den Einstellungen den Zugriff auf „Nicht stören“ erlauben."
@@ -326,17 +349,6 @@ mod ui {
                 ""
             };
             self.ui.set_hint(hint.into());
-            self.ui.set_pair_request(if self.settings.always_on && st.flags & flag::PAIR_REQUEST != 0 && !running {
-                format!("Der PC {peer} möchte sich koppeln, das Handy ist aber noch mit einem anderen PC (oder einer älteren Installation) gekoppelt.").into()
-            } else {
-                SharedString::new()
-            });
-            let paired = if self.engine_running() {
-                st.flags & flag::PAIRED != 0
-            } else {
-                self.tick % 8 == 1 && PairingFile::load(&self.files).pairing().is_some() || self.tick % 8 != 1 && self.ui.get_paired()
-            };
-            self.ui.set_paired(paired);
             self.ui.set_always_on_state(self.always_on_state().into());
             self.heal_always_on(false);
             if self.pending_start && self.java.can_record() {
@@ -470,46 +482,168 @@ mod ui {
             }
         }
 
-        fn always_on_state(&self) -> &'static str {
+        fn always_on_state(&self) -> String {
             if !self.settings.always_on {
-                return "Aus · auf Handy und PC einschalten, dann startet das Mikrofon bei Bedarf von selbst.";
+                return "Aus · auf Handy und PC einschalten, dann startet das Mikrofon bei Bedarf von selbst.".into();
             }
             let st = &self.status;
             match st.code {
                 StatusCode::Standby if st.flags & flag::PAIRED == 0 => {
-                    "An · wartet auf den PC. Dort Always-On einschalten und diese Handy-IP eintragen."
+                    "An · wartet auf den PC. Dort Always-On einschalten und diese Handy-IP eintragen.".into()
+                }
+                StatusCode::Standby if st.flags & flag::PAUSED != 0 => {
+                    "An · gestoppt, bis ein Programm am PC das Mikrofon neu öffnet.".into()
                 }
                 StatusCode::Standby => {
-                    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-                    let present = now.saturating_sub(st.pc_seen as u64) * 1000 < LINK_VALID_MS;
-                    if !present {
-                        "An · der PC ist nicht erreichbar oder Always-On ist dort aus."
-                    } else if st.pc_flags & link::ALWAYS_ON == 0 {
-                        "An · am PC ist Always-On aus."
-                    } else if st.flags & flag::PAUSED != 0 {
-                        "An · gestoppt, bis ein Programm am PC das Mikrofon neu öffnet."
-                    } else {
-                        "An · mit dem PC verbunden. Das Mikrofon startet, sobald dort ein Programm es nutzt."
+                    let ready: Vec<String> =
+                        self.pairings.iter().filter(|p| !p.blocked && self.pc_ready(p.id())).map(|p| self.pc_name(p)).collect();
+                    match (ready.len(), self.pairings.iter().all(|p| p.blocked)) {
+                        (0, true) => "An · alle gekoppelten PCs sind pausiert.".into(),
+                        (0, _) if self.pairings.len() > 1 => "An · kein gekoppelter PC ist erreichbar, oder Always-On ist dort aus.".into(),
+                        (0, _) => "An · der PC ist nicht erreichbar, oder Always-On ist dort aus.".into(),
+                        _ => format!("An · bereit für {}. Das Mikrofon startet, sobald dort ein Programm es nutzt.", ready.join(", ")),
                     }
                 }
-                StatusCode::Streaming => "An · der PC nutzt das Mikrofon.",
-                StatusCode::Starting | StatusCode::Ready => "An · Mikrofon läuft.",
-                StatusCode::Error => "An · Fehler, wird neu gestartet …",
-                StatusCode::Stopped if self.last_heal.is_some_and(|t| t.elapsed() < Duration::from_secs(5)) => "An · wird bereitgestellt …",
-                StatusCode::Stopped => "An, aber beendet · App neu öffnen oder aus- und einschalten.",
+                StatusCode::Streaming => "An · der PC nutzt das Mikrofon.".into(),
+                StatusCode::Starting | StatusCode::Ready => "An · Mikrofon läuft.".into(),
+                StatusCode::Error => "An · Fehler, wird neu gestartet …".into(),
+                StatusCode::Stopped if self.last_heal.is_some_and(|t| t.elapsed() < Duration::from_secs(5)) => "An · wird bereitgestellt …".into(),
+                StatusCode::Stopped => "An, aber beendet · App neu öffnen oder aus- und einschalten.".into(),
             }
         }
 
-        /// Removes the pairing here and on the PC.
-        fn unpair(&mut self) {
-            if self.engine_running() {
-                self.java.send(java::SET, "unpair", 1);
-            } else {
-                let mut p = PairingFile::load(&self.files);
-                p.set(None);
-                let _ = p.save(&self.files);
-                self.ui.set_paired(false);
+        // ---- paired PCs --------------------------------------------------------
+
+        fn pc_name(&self, p: &Pairing) -> String {
+            let own = self.settings.pc_names.get(&p.id()).filter(|n| !n.is_empty());
+            match (own, p.name.as_str(), p.pc) {
+                (Some(n), _, _) => n.clone(),
+                (None, "", Some(ip)) => format!("PC {ip}"),
+                (None, "", None) => "PC".into(),
+                (None, name, _) => name.into(),
             }
+        }
+
+        /// Seconds since the last report of this PC.
+        fn pc_age(&self, id: u32) -> Option<u64> {
+            let seen = self.live.pc(id).map(|l| l.seen).filter(|s| *s != 0)?;
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            Some(now.saturating_sub(seen))
+        }
+
+        /// Reachable and Always-On is switched on there.
+        fn pc_ready(&self, id: u32) -> bool {
+            self.engine_running()
+                && self.pc_age(id).is_some_and(|age| age * 1000 < LINK_VALID_MS)
+                && self.live.pc(id).is_some_and(|l| l.flags & link::ALWAYS_ON != 0)
+        }
+
+        fn pc_state(&self, p: &Pairing) -> String {
+            let id = p.id();
+            if self.live.active == id {
+                return "Nutzt gerade das Mikrofon".into();
+            }
+            if self.pc_ready(id) {
+                let demand = self.live.pc(id).is_some_and(|l| l.flags & link::DEMAND != 0);
+                return if p.blocked {
+                    "Erreichbar · pausiert"
+                } else if demand && self.live.active != 0 {
+                    "Wartet · ein anderer PC nutzt das Mikrofon"
+                } else {
+                    "Bereit"
+                }
+                .into();
+            }
+            let off = self.live.pc(id).is_some_and(|l| l.flags & link::ALWAYS_ON == 0);
+            match self.pc_age(id) {
+                None => "Noch nicht verbunden".into(),
+                Some(0..=119) if off => "Always-On ist dort aus".into(),
+                Some(0..=119) => "Gerade nicht erreichbar".into(),
+                Some(age @ 120..=7199) => format!("Zuletzt gesehen vor {} Minuten", age / 60),
+                Some(age @ 7200..=172_799) => format!("Zuletzt gesehen vor {} Stunden", age / 3600),
+                Some(age) => format!("Zuletzt gesehen vor {} Tagen", age / 86_400),
+            }
+        }
+
+        fn refresh_pcs(&mut self) {
+            use slint::Model;
+            self.pairings = PairingFile::load(&self.files).pairings();
+            self.live = PcsFile::load(&self.files);
+            if !self.engine_running() {
+                self.live.active = 0;
+                self.live.request = None;
+            }
+            let rows: Vec<PcItem> = self
+                .pairings
+                .iter()
+                .map(|p| PcItem {
+                    id: p.id() as i32,
+                    name: self.pc_name(p).into(),
+                    state: self.pc_state(p).into(),
+                    online: self.live.active == p.id() || self.pc_ready(p.id()) && !p.blocked,
+                    blocked: p.blocked,
+                })
+                .collect();
+            // Only touch changed rows: replacing them would end a rename.
+            if rows.len() != self.pc_rows.row_count() {
+                self.pc_rows.set_vec(rows);
+            } else {
+                for (i, row) in rows.into_iter().enumerate() {
+                    if self.pc_rows.row_data(i).as_ref() != Some(&row) {
+                        self.pc_rows.set_row_data(i, row);
+                    }
+                }
+            }
+            let request = self.live.request.clone().unwrap_or_default();
+            self.ui.set_request_id(request.id as i32);
+            self.ui.set_request_text(
+                match (request.id, request.name.as_str()) {
+                    (0, _) => String::new(),
+                    (_, "") => format!("Ein PC ({}) möchte sich koppeln.", request.ip),
+                    (_, name) => format!("„{name}“ ({}) möchte sich koppeln.", request.ip),
+                }
+                .into(),
+            );
+        }
+
+        fn pc_command(&mut self, command: PcCommand) {
+            if self.engine_running() {
+                let (key, id) = match command {
+                    PcCommand::Allow(id) => ("pc_allow", id),
+                    PcCommand::Deny(id) => ("pc_deny", id),
+                    PcCommand::Block(id, true) => ("pc_block", id),
+                    PcCommand::Block(id, false) => ("pc_unblock", id),
+                    PcCommand::Remove(id) => ("pc_remove", id),
+                };
+                self.java.send(java::SET, key, id as i32);
+                if matches!(command, PcCommand::Allow(_) | PcCommand::Deny(_)) {
+                    self.ui.set_request_id(0);
+                    self.ui.set_request_text("".into());
+                }
+            } else {
+                let mut file = PairingFile::load(&self.files);
+                file.command(command);
+                let _ = file.save(&self.files);
+                self.refresh_pcs();
+            }
+            if let PcCommand::Remove(id) = command {
+                if self.settings.pc_names.remove(&id).is_some() {
+                    self.save();
+                }
+            }
+        }
+
+        /// An empty name restores the computer name.
+        fn pc_rename(&mut self, id: u32, name: &str) {
+            let name = clean_name(name);
+            let own = self.pairings.iter().any(|p| p.id() == id && p.name == name);
+            if name.is_empty() || own {
+                self.settings.pc_names.remove(&id);
+            } else {
+                self.settings.pc_names.insert(id, name);
+            }
+            self.save();
+            self.refresh_pcs();
         }
 
         fn set_always_on(&mut self, v: bool) {

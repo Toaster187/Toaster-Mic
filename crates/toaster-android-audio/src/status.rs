@@ -46,8 +46,6 @@ pub mod flag {
     pub const MANUAL: u8 = 32;
     /// Stopped by the user until the PC no longer needs the microphone.
     pub const PAUSED: u8 = 64;
-    /// Another PC (address in `peer`) wants to pair.
-    pub const PAIR_REQUEST: u8 = 128;
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -64,10 +62,6 @@ pub struct Status {
     pub pid: u32,
     /// Milliseconds since the PC's last sign of life (HELLO), 0 without PC.
     pub link_age_ms: u16,
-    /// Unix time in seconds of the paired PC's last Always-On report, 0: none.
-    pub pc_seen: u32,
-    /// Bits of `toaster_core::wire::link` from that report.
-    pub pc_flags: u8,
     pub message: String,
 }
 
@@ -95,8 +89,6 @@ impl Status {
         }
         b[26..28].copy_from_slice(&(n as u16).to_le_bytes());
         b[28..28 + n].copy_from_slice(&msg[..n]);
-        b[SIZE - 20..SIZE - 16].copy_from_slice(&self.pc_seen.to_le_bytes());
-        b[SIZE - 16] = self.pc_flags;
         b[SIZE - 12..SIZE - 10].copy_from_slice(&self.link_age_ms.to_le_bytes());
         b[SIZE - 8..SIZE - 4].copy_from_slice(&self.pid.to_le_bytes());
         b[SIZE - 4..].copy_from_slice(&seq.to_le_bytes());
@@ -119,8 +111,6 @@ impl Status {
             packets: u32::from_le_bytes(b[22..26].try_into().unwrap()),
             pid: u32::from_le_bytes(b[SIZE - 8..SIZE - 4].try_into().unwrap()),
             link_age_ms: u16::from_le_bytes([b[SIZE - 12], b[SIZE - 11]]),
-            pc_seen: u32::from_le_bytes(b[SIZE - 20..SIZE - 16].try_into().unwrap()),
-            pc_flags: b[SIZE - 16],
             message: String::from_utf8_lossy(&b[28..28 + n]).into_owned(),
         })
     }
@@ -211,7 +201,7 @@ mod tests {
 
     #[test]
     fn roundtrip_and_torn_detection() {
-        let s = Status { code: StatusCode::Streaming, channels: 3, flags: flag::STUDIO, peak: 1234, peer: [192, 168, 1, 5], packets: 99, pid: 4321, link_age_ms: 250, pc_seen: 1_790_000_000, pc_flags: 3, message: "Überträgt · Studio".into(), ..Default::default() };
+        let s = Status { code: StatusCode::Streaming, channels: 3, flags: flag::STUDIO, peak: 1234, peer: [192, 168, 1, 5], packets: 99, pid: 4321, link_age_ms: 250, message: "Überträgt · Studio".into(), ..Default::default() };
         let b = s.encode(7);
         assert_eq!(Status::decode(&b), Some(s.clone()));
         let mut torn = b;
